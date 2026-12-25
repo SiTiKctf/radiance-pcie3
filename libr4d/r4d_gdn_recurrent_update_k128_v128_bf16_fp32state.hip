@@ -110,7 +110,7 @@ __device__ __forceinline__ void ru_store8(typename ru_state<SDT>::T* p, const fl
 // workgroups on 64 CUs, and the working set fits the last-level cache. v rows are independent
 // (dot products contract over k; the update is per (v, k)); only the fused RMS norm spans the
 // row, so VS > 1 is compiled without it.
-#define WGTARGET 64             // workgroups the v-row split aims for
+#define WGTARGET 64             // workgroups the v-row split aims for (32 on a 16-WGP card)
 
 __device__ __forceinline__ float ru_softplus(float x, float thr) {
   if (x > thr) return x;
@@ -1266,8 +1266,10 @@ static bool ru_anchor() {
 // the state would otherwise stay in the last-level cache and become the next GEMM's write-back
 // (6.3 MB at one sequence: ~3% of a step) and loses when nothing survives anyway (50 MB at eight:
 // ~2% slower). The threshold leaves cache room for the streaming weights. Under anchor state the
-// hint nets about -100 us a step; under per-candidate state the flood is ~8x larger.
+// hint nets about -100 us a step; under per-candidate state the flood is ~8x larger. The threshold
+// is a quarter of the R9700's 64 MB cache; ru_nt_bytes() halves it with the cache on a small card.
 #define RU_NT_MB 16
+static inline long ru_nt_bytes() { return r4d_card_scaled((long)RU_NT_MB) * 1024 * 1024; }
 
 // `oq_i8` picks the folded quantiser's codes: E4M3 (0) or int8 (1); see the kernel's epilogue.
 static int ru_update_launch(
@@ -1287,7 +1289,7 @@ static int ru_update_launch(
   // Fill the GPU: split a head's v rows until there are at least WGTARGET workgroups, at most
   // four ways (64 threads, two waves).
   int vs = 1;
-  if (!nm0) { const int want = (WGTARGET + N * H - 1) / (N * H);
+  if (!nm0) { const int want = (r4d_card_scaled(WGTARGET) + N * H - 1) / (N * H);
               vs = want >= 4 ? 4 : (want >= 2 ? 2 : 1); }
   // The shift marker forbids splitting a head: with vs > 1 one workgroup could stamp this step's
   // marker before another read the previous one, and they would disagree on the page shift. The
@@ -1332,7 +1334,7 @@ static int ru_update_launch(
   // without it.
   const long slots_written = anc ? 1 : (long)indices_width;
   const long flood = (long)N * slots_written * state_slot_stride * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const bool nt = flood <= ru_nt_bytes();
   // Anchor bounds: six columns are addressed (three anchor, three factor), and the factor block
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
@@ -1412,7 +1414,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : (long)sidx_width;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const bool nt = flood <= ru_nt_bytes();
   if (oq_i8 == 2 && anc && !w_f32 && !sdt && N * H <= 8) {
     constexpr int vs = 2;
     const dim3 vgrid((unsigned)(N * H * vs)), vblk((unsigned)(RU_V / vs * 2));
@@ -1483,7 +1485,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
   if ((long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const bool nt = flood <= ru_nt_bytes();
   const dim3 grid((unsigned)(N * H)), blk(RU_V * 2);
 #define RT_LAUNCH_CH(NM, NTC, SDTC, CH_)                                                      \
   hipLaunchKernelGGL((r4d_gdn_recurrent_update_kernel<1, NM, 1, NTC, 1, 0, SDTC, 1, CH_, 1>), \

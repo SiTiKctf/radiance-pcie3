@@ -4946,7 +4946,7 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
     // One workgroup per row, so a decode batch is 8-72 workgroups and the kernel is latency bound;
     // the workgroup width is the parallelism knob (crossover table in r4d_act_threads). The sum of
     // squares is folded in kR4dSumLanes' partition at every width, as rmsnorm_bf16 folds it.
-    const int thr = r4d_act_threads(M, n);
+    const int thr = r4d_act_threads(M, n, r4d_tune_wgps());
     const uint32_t gx = ch ? (uint32_t)M
                            : r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(thr / (int)kWave));
 #define R4D_RQ_K(K_)                                                                            \
@@ -5017,7 +5017,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     // Otherwise, when nkb == 1 (e.g. TP4 narrow FFN slices with n == 128), pack up to 8 rows into
     // one workgroup so decode and prefill do not flood the WGP dispatcher with 1-wave (32-thread)
     // workgroups. Numerics are wave-local.
-    const int act_waves = r4d_act_threads(M, n) / (int)kWave;
+    const int act_waves = r4d_act_threads(M, n, r4d_tune_wgps()) / (int)kWave;
     int thr;
     uint32_t gx = (uint32_t)M;
     if (g32) {
@@ -5100,7 +5100,7 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     const int nkb = (n + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
     // A wave a group, capped at r4d_act_threads' width, as gated_quant_fp8 above.
-    const int thr = std::min(nkb, r4d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    const int thr = std::min(nkb, r4d_act_threads(M, n, r4d_tune_wgps()) / (int)kWave) * (int)kWave;
     /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. */
     const bool ch = chain && rot && M <= 64 * 32;
 #define R4D_GTQ_K(K_)                                                                           \

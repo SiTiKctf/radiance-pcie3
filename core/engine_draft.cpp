@@ -1186,6 +1186,83 @@ void Engine::block_shape(int* block, int* steps) {
     }
 }
 
+namespace {
+
+/* RADIANCE_DF2_RHO / RADIANCE_DF2_GAMMA: a coupled block drafter's verify cut by utility instead of
+ * the --draft-depth-stop threshold. A row verifies the r in [mn, mx] that maximises
+ *
+ *     E[tok](r) / (rho + r + gamma r^2),    E[tok](r) = 1 + sum_{i <= r} prod_{j <= i} s_j,
+ *
+ * rho being the step's fixed cost in verify rows and gamma the growth of a row's cost with the
+ * depth (the union of routed experts read over the link). E[tok] is concave in r and the cost
+ * convex, so the score has one peak and stopping at the first round that does not raise it finds
+ * the maximum. Stopping there is also what keeps the verify exact (sched/draft_depth.h): whether
+ * round r is verified reads the laws Q_1 .. Q_r, functions of x_1 .. x_{r-1}, and never x_r or
+ * what followed it. So under the `path` statistic round r enters the score by its law's top mass
+ * and only its ancestors by the mass of the token drawn. A round with no law verifies `lawless`
+ * drafts (0: all mx), as the threshold rule does. */
+struct Df2Cost { double rho = 0.0, gamma = 0.0; };
+
+int df2_utility_cut(const RadMtpCoupleState* st, int64_t pitch, int mn, int mx, int stat,
+                    Df2Cost c, int lawless) {
+    double conf = 1.0, tok = 1.0, best = 0.0;
+    for (int r = 1; r <= mx; ++r) {
+        const RadMtpCoupleState& cs = st[(int64_t)(r - 1) * pitch];
+        const double top = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+        const double own = stat == DRAFT_DEPTH_PATH ? draft_depth_stat(cs, r, stat) : top;
+        if (top < 0.0 || own < 0.0)
+            return std::max(std::max(r - 1, mn), lawless > 0 ? std::min(lawless, mx) : mx);
+        tok += conf * top;
+        const double score = tok / (c.rho + (double)r + c.gamma * (double)r * (double)r);
+        if (r > mn && !(score > best)) return r - 1;
+        best = score;
+        conf *= own;
+    }
+    return mx;
+}
+
+/* RADIANCE_DF2_PCIE_AUTO=1: rho and gamma from the share of routed experts read off the device,
+ * smoothstep between two ends. Few misses: rows are cheap beside the step, so the cut goes deep
+ * (6 drafts at full confidence). Many: each row brings experts over the link, so it stops near 3.
+ * The ends are chosen for those depths, not fitted to step times. */
+constexpr Df2Cost kDf2LowMiss{3.5, 0.05}, kDf2HighMiss{3.0, 0.12};
+constexpr double  kDf2MissLo = 0.10, kDf2MissHi = 0.40;
+constexpr double  kDf2MissAlpha = 1.0 / 16.0;   /* EWMA weight of one drafting step */
+
+Df2Cost df2_auto_cost(double miss) {
+    const double x = std::min(std::max((miss - kDf2MissLo) / (kDf2MissHi - kDf2MissLo), 0.0), 1.0);
+    const double t = x * x * (3.0 - 2.0 * x);
+    return { kDf2LowMiss.rho + t * (kDf2HighMiss.rho - kDf2LowMiss.rho),
+             kDf2LowMiss.gamma + t * (kDf2HighMiss.gamma - kDf2LowMiss.gamma) };
+}
+
+/* The live miss rate from the heat engines' cumulative counters. Kept per step thread, each engine
+ * having its own; another engine on the thread, or counters that went back, starts it over. */
+struct Df2Miss {
+    const void* owner = nullptr;
+    uint64_t routed = 0, resident = 0;
+    double   miss = -1.0;    /* < 0: nothing routed yet */
+    bool     logged = false;
+
+    void observe(const void* who, uint64_t rt, uint64_t rs) {
+        if (who != owner || rt < routed || rs < resident) {
+            *this = Df2Miss{};
+            owner = who;
+            routed = rt;
+            resident = rs;
+            return;   /* baseline only: skip prefill counters accumulated before first draft */
+        }
+        if (rt == routed) return;
+        /* The two counters are read one after the other, so a delta may be off by one histogram. */
+        const double hit = std::min((double)(rs - resident) / (double)(rt - routed), 1.0);
+        miss = miss < 0.0 ? 1.0 - hit : miss + kDf2MissAlpha * (1.0 - hit - miss);
+        routed = rt;
+        resident = rs;
+    }
+};
+
+}  /* namespace */
+
 int Engine::issue_block_drafter(int step, StepOut& so) {
     block_rows_ = 0;
     if (!block_drafting()) return RAD_OK;
@@ -1341,6 +1418,52 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
 #endif
         }
         RAD_TRY(rad_event_sync(depth_ev_[0]));
+        /* The utility cut (df2_utility_cut), off unless asked for: rho 0 is the threshold below. */
+        static const Df2Cost df2_env = [] {
+            auto num = [](const char* k) {
+                const char* e = std::getenv(k);
+                const double v = e && *e ? std::atof(e) : 0.0;
+                return v > 0.0 && v < 1e6 ? v : 0.0;
+            };
+            const Df2Cost c{ num("RADIANCE_DF2_RHO"), num("RADIANCE_DF2_GAMMA") };
+            if (c.rho > 0.0)
+                RAD_INFO("DFlash2 utility cut: argmax E[tok](r) / (%.3g + r + %.3g r^2) in place of "
+                         "--draft-depth-stop", c.rho, c.gamma);
+            return c;
+        }();
+        static const bool df2_auto = [] {
+            const char* e = std::getenv("RADIANCE_DF2_PCIE_AUTO");
+            return e && e[0] == '1' && !e[1];
+        }();
+        Df2Cost cost = df2_env;
+        if (df2_auto) {
+            /* With no routed expert counted (a static plan has no heat engine) the explicit pair,
+             * or the threshold, stands. */
+            static thread_local Df2Miss live;
+            uint64_t routed = 0, resident = 0;
+            for (const auto& rk : ranks_) {
+                if (!rk->heat.enabled()) continue;
+                const HeatStats hs = rk->heat.stats();
+                routed   += hs.routed;
+                resident += hs.routed_resident;
+            }
+            live.observe(this, routed, resident);
+            if (live.miss >= 0.0) {
+                cost = df2_auto_cost(live.miss);
+                if (!live.logged) {
+                    live.logged = true;
+                    RAD_INFO("DFlash2 utility cut follows the live expert miss rate "
+                             "(RADIANCE_DF2_PCIE_AUTO): %.1f%% now, rho %.2f gamma %.3f",
+                             100.0 * live.miss, cost.rho, cost.gamma);
+                }
+            }
+        }
+        if (cost.rho > 0.0) {
+            for (int i = 0; i < n; ++i)
+                depth_of_[(size_t)i] = df2_utility_cut(couple_readback_ + i, couple_rows_, mn, mx,
+                                                       depth_cfg_.stat, cost, df2_lawless_);
+            return RAD_OK;
+        }
         if (df2_lawless_ > 0) {
             for (int i = 0; i < n; ++i)
                 depth_of_[(size_t)i] = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn,

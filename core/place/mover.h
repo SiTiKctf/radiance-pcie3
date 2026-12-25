@@ -384,6 +384,9 @@ struct MoverStats {
     /* Host copies given to budgeted victims (Mover::donor_slot); donors moved rather than
      * dropped by a recall or shrink; recalls that found no free slot for a donor. */
     uint64_t donated = 0, relocated = 0, stranded = 0;
+    /* Host copies a hot budgeted resident handed to a demotion (Mover::spare_copy), and the
+     * fills RADIANCE_REFILL_MOVES or the DMA queue's room left for a later step. */
+    uint64_t copies_ceded = 0, refills_paced = 0;
     uint64_t ssd_reads = 0, ssd_bytes = 0;
     /* The staging leg of the same bytes: the file stager's copies from its pinned windows
      * into the VRAM staging buffer, which cross the link. Moves out of h2d_bytes so the
@@ -430,7 +433,7 @@ struct MoverCounters {
                       pool_evictions, ssd_layers, ssd_units, ssd_read_bytes, ssd_preads,
                       ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes,
                       pool_claims, pool_returns, pool_starved_full, pool_claimed_bytes,
-                      pool_squeezes, pool_gap_bytes;
+                      pool_squeezes, pool_gap_bytes, copies_ceded, refills_paced;
 
     MoverStats snapshot() const {
         MoverStats s;
@@ -476,6 +479,8 @@ struct MoverCounters {
         s.pool_claimed_bytes = pool_claimed_bytes;
         s.pool_squeezes      = pool_squeezes;
         s.pool_gap_bytes     = pool_gap_bytes;
+        s.copies_ceded       = copies_ceded;
+        s.refills_paced      = refills_paced;
         return s;
     }
 };
@@ -847,6 +852,18 @@ public:
     MoverStats stats() const { return stats_.snapshot(); }
     std::string report() const;
 
+    /* Move records in all, and the ones free now. */
+    int64_t move_records() const { return (int64_t)moves_.size(); }
+    int64_t free_move_records() const {
+        int64_t n = 0;
+        for (const Move& m : moves_) n += m.state == Move::State::Free;
+        return n;
+    }
+    /* Whether the slot ledgers agree with the units, for an idle mover (no record in use): every
+     * slab and pool slot is held by exactly one unit or free, every unit off the card has a pool
+     * slot, and n_donated counts the lent residents without one. The first fault goes to `why`. */
+    bool slots_consistent(std::string* why) const;
+
 private:
     /* One in-flight relocation: Free -> Copying -> Published -> Quarantine -> Free. Transfers
      * are asynchronous; every transition is made by the dispatch thread at a layer boundary. No
@@ -1138,6 +1155,14 @@ private:
      * the back). Ranked once per dispatch; `at` is that dispatch. */
     struct DonorRank { int at = -1; std::vector<std::vector<std::pair<float, int32_t>>> by_layer; };
     std::vector<DonorRank> donors_;
+    /* spare_copy()'s candidates per class, a max-heap on heat; built on first need after each
+     * retire(). */
+    struct CopyRank { bool ok = false; std::vector<std::pair<float, int32_t>> by_heat; };
+    std::vector<CopyRank> copies_;
+    /* RADIANCE_FAST_REFILL: the most empty lent slots a class fills in one balance(), or 0 for the
+     * stock fill of all of them at once. */
+    int64_t refill_moves_ = 0;
+    int64_t fill_cap() const;
     /* Per class, the layer of the unit each pool slot held at layout. The pool is filled in unit
      * order, so a layer's pooled units start out adjacent (pool_slot_for). */
     std::vector<std::vector<int32_t>> pool_layer_;
@@ -1249,6 +1274,10 @@ private:
      * slot, which stays in VRAM without it. From a unit of `layer`, or of any layer when
      * negative; -1 when no unit may give one. Rationale at the definition. */
     int64_t donor_slot(size_t klass, int32_t layer, HeatEngine* heat);
+    /* Under Plan::partial_copyless, a pool slot when none is free: the host copy of the hottest
+     * resident in a budgeted slot, which stays there and demotes by a copy if it ever must. -1
+     * when no unit may give one. */
+    int64_t spare_copy(size_t klass, HeatEngine* heat);
     /* A donor out of a lent slot into a free budgeted one, if one is free: false when none is. */
     bool migrate(int32_t unit, HeatEngine* heat);
     /* One promotion out of the unit's pool slot into `slot`, which the caller has taken. */

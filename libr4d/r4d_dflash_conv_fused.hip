@@ -373,7 +373,7 @@ extern "C" int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs* a, RadStream strea
 
     const uint32_t gshift    = (uint32_t)__builtin_ctz((unsigned)cgrp);
     const uint32_t blockmask = (uint32_t)(bsz - 1);
-    const int thr            = r4d_act_threads((int)T, (int)H);
+    const int thr            = r4d_act_threads((int)T, (int)H, r4d_tune_wgps());
     const bool wf32          = w->dtype == RAD_F32;
     const bool chain         = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
 

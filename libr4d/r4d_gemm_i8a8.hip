@@ -58,8 +58,9 @@ constexpr uint32_t kFKNarrow = 256;
 // ---- the prefill tile: its geometry and body (shared with the IQR tile) ------------------------
 #include "r4d_gemm_8a8_prefill.h"
 
-// Blocks the split aims for. A fixed tuning default, not derived from the CU count: `ksplit` sets
-// the order K partials are summed in, so deriving it would make output depend on the card.
+// Waves the split aims for on the R9700; split_target() halves it on a card of 16 WGPs or fewer.
+// `ksplit` sets the order K partials are summed in, so the two differ in an output's last bits:
+// one value for every card of 32 WGPs, and RADIANCE_GFX1200_TUNE=0 where unlike cards must agree.
 //
 // `gx * mw` is N/16, so the rule depends on N alone. A target of 512 leaves the attention
 // projections (4096-5120 rows) at ~60% of their split speed; 256 leaves the 2048-3072-row
@@ -71,6 +72,7 @@ constexpr uint32_t kFKNarrow = 256;
 // answer and the launch would silently fall back to ksplit 1. A lower target would also
 // repartition K and change the emitted text, so the target is kept.
 constexpr uint32_t kSplitTarget = 128u;
+inline uint32_t split_target() { return r4d_card_scaled(kSplitTarget); }
 // Split cap when the output is thin (`M*N < 8192`), where the reduce could be thinner than the GEMM
 // the split widened. The reduce keeps eight loads in flight, which lets the cap sit this high.
 constexpr uint32_t kSplitThinCap = 64u;
@@ -2135,21 +2137,23 @@ __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-                             uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld) {
+                             uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, uint32_t group_m) {
     gemm_8a8_prefill_body<RB, PrefillPlain, false, SB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld,
-                                                       sw_ld, PrefillPlain{});
+                                                       sw_ld, group_m, PrefillPlain{});
 }
 
-/* 4-wave 128(N) x 64(M) prefill tile for small-grid prefill shapes (fewer than 96 128x128 blocks),
+/* 4-wave 128(N) x 64(M) prefill tile for small-grid prefill shapes (fewer than 96 128x128 blocks,
+ * 48 on a 16-WGP card: three a WGP),
  * doubling workgroup parallelism across the 32 WGPs while keeping bit-identical wave accumulators
  * and fold order. */
 __global__ __launch_bounds__(kPWW * kWave) R4D_WAVES(6)
 void gemm_8a8_prefill_m64_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                                  const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                                  uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-                                 uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld) {
+                                 uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld,
+                                 uint32_t group_m) {
     gemm_8a8_prefill_body<0, PrefillPlain, false, kBlock, false, 1u>(
-        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{});
+        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, group_m, PrefillPlain{});
 }
 
 /* The same int8 prefill tile over a row-major weight and row-major per-row scales: the container's
@@ -2159,9 +2163,11 @@ __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void gemm_8a8_prefill_row_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                                  const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                                  uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-                                 uint32_t a_ld, uint32_t sa_ld, uint32_t w_ld, uint32_t sw_ld) {
+                                 uint32_t a_ld, uint32_t sa_ld, uint32_t w_ld, uint32_t sw_ld,
+                                 uint32_t group_m) {
     gemm_8a8_prefill_body<0, PrefillPlain, false, kBlock, true>(
-        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{}, nullptr, nullptr, w_ld);
+        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, group_m, PrefillPlain{}, nullptr, nullptr,
+        w_ld);
 }
 
 // The narrow tile's K width is kFKNarrow (256 B); 128 B loses at every wave count (see `kTPR`), and
@@ -2199,7 +2205,8 @@ unsigned int* split_ctr(RadStream s, const void* out) {
 //     weight at M = 64 (served from cache, but it is the drop from 586 to 460 GB/s on gate_up).
 //     MW = 8 halves it at the same N/16 waves. The crossover is where NT leaves 1.
 //   - M > 32 and N >= 2048: MW = 16 (FM = 256, legal because the fold reads the weight scale per
-//     wave). Halves the re-read again; narrower N would leave too few blocks for 32 WGPs.
+//     wave). Halves the re-read again; narrower N would leave too few blocks for 32 WGPs. That
+//     is four waves a WGP, so a 16-WGP card takes it from N = 1024.
 //
 // Token tiles NT = ceil(M/16), including 3: rounding 33..48 up to a 64-token tile would spend
 // three-eighths of the work at M = 40 on padding.
@@ -2213,7 +2220,7 @@ unsigned int* split_ctr(RadStream s, const void* out) {
 uint32_t narrow_mw(uint32_t n, uint32_t m) {
     uint32_t mw = 4u;
     if (m > 16u && (n % 128u) == 0u) mw = 8u;
-    if (m > 32u && n >= 2048u && (n % 256u) == 0u) mw = 16u;
+    if (m > 32u && n >= r4d_card_scaled(2048u) && (n % 256u) == 0u) mw = 16u;
     /* Regrouping the same waves into more or fewer blocks (e.g. N = 2560: 40 blocks at MW 4) is
      * slower both ways: the cost is per-block work (activation re-read, scale plane, prologue), not
      * scheduling balance. */
@@ -2253,10 +2260,10 @@ std::atomic<uint32_t> g_split_waves_force{0u};
 
 // The split, given the narrow grid. Shared by the scratch query and the launch so they agree on the
 // number of partial planes.
-// `target` is the waves the split aims for: kSplitTarget for the i8a8 tiles; the IQR
+// `target` is the waves the split aims for: split_target() for the i8a8 tiles; the IQR
 // narrow tile (r4d_gemm_iqr.hip), whose waves decode before they multiply, asks for more.
 uint32_t narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck_out,
-                       uint32_t target = kSplitTarget) {
+                       uint32_t target = split_target()) {
     *ck_out = 0;
     if (const uint32_t f = g_split_waves_force.load(std::memory_order_relaxed)) target = f;
     const uint32_t mw = narrow_mw(N, M);
@@ -2553,7 +2560,7 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     const uint32_t m_blks = ((uint32_t)M + kPBM - 1u) / kPBM;
     const uint32_t n_blks = (uint32_t)N / kPBN;
     if constexpr (RB == 0 && SB == kBlock) {
-        if (m_blks * n_blks < 96u) {
+        if (m_blks * n_blks < r4d_card_scaled(96u)) {
             constexpr uint32_t kM64 = kPBM / 2u;
             const uint32_t m64_blks = ((uint32_t)M + kM64 - 1u) / kM64;
             const dim3 grid(r4d_cliff_rows(m64_blks * n_blks, 1u, kPWW), 1u, 1u);
@@ -2561,7 +2568,8 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
                                     grid, dim3(kPWW * kWave), 0, (const uint8_t*)a,
                                     (const float*)ascale, (const uint8_t*)wq, (const uint16_t*)ws,
                                     (uint16_t*)c, (uint32_t)M, (uint32_t)K, (uint32_t)N,
-                                    (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)sw_ld);
+                                    (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)sw_ld,
+                                    r4d_group_m());
             return rc == RAD_OK && hipGetLastError() == hipSuccess ? 0 : -6;
         }
     }
@@ -2570,7 +2578,7 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
                             dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
                             (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
                             (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
-                            (uint32_t)sw_ld);
+                            (uint32_t)sw_ld, r4d_group_m());
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? 0 : -6;
 }
 
@@ -3029,7 +3037,8 @@ extern "C" int r4d_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
                            (const float*)r4d_addr(g.ascale), (const uint8_t*)r4d_addr(g.b),
                            (const uint16_t*)r4d_addr(g.bscale), (uint16_t*)r4d_addr(g.y),
                            (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
-                           (uint32_t)g.sa_ld, (uint32_t)g.w_ld, (uint32_t)g.sw_ld);
+                           (uint32_t)g.sa_ld, (uint32_t)g.w_ld, (uint32_t)g.sw_ld,
+                           r4d_group_m());
     return e == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
 }
 

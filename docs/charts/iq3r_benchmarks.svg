@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 496" width="880" height="496" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Qwen4-35B-A3B IQ3R: decode throughput</title>
+<desc id="d">bench512 Base: 136.2; bench512 Tuned: 132.1; bench512 Stage 3: 179.6; 32k Base: 117.8; 32k Tuned: 101.6; 32k Stage 3: 119.8; 197k Base: 101.0; 197k Tuned: not measured; 197k Stage 3: 140.1; 197k-71 Base: 56.2; 197k-71 Tuned: 95.3; 197k-71 Stage 3: 147.3</desc>
+<rect x="0.5" y="0.5" width="879" height="495" rx="8" fill="#ffffff" stroke="#c2c2c2"/>
+<text x="28.0" y="36.0" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Qwen4-35B-A3B IQ3R: decode throughput</text>
+<text x="28.0" y="58.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">RX 9060 XT 16 GB, PCIe 3.0 x16. Higher is better.</text>
+<rect x="28" y="76" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="46.0" y="86.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Base</text>
+<rect x="100.8" y="76" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="118.8" y="86.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Tuned</text>
+<rect x="180.8" y="76" width="12" height="12" rx="3" fill="#00b894"/>
+<text x="198.8" y="86.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Stage 3</text>
+<line x1="64" x2="856" y1="400.0" y2="400.0" stroke="#c2c2c2"/>
+<text x="56.0" y="404.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">0</text>
+<line x1="64" x2="856" y1="329.5" y2="329.5" stroke="#e7e7e7"/>
+<text x="56.0" y="333.5" font-size="12" fill="#666666" text-anchor="end" font-weight="400">50</text>
+<line x1="64" x2="856" y1="259.0" y2="259.0" stroke="#e7e7e7"/>
+<text x="56.0" y="263.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">100</text>
+<line x1="64" x2="856" y1="188.5" y2="188.5" stroke="#e7e7e7"/>
+<text x="56.0" y="192.5" font-size="12" fill="#666666" text-anchor="end" font-weight="400">150</text>
+<line x1="64" x2="856" y1="118.0" y2="118.0" stroke="#e7e7e7"/>
+<text x="56.0" y="122.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">200</text>
+<text x="28.0" y="110.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">tok/s</text>
+<path d="M105.0 400V212.0Q105.0 208.0 109.0 208.0H125.0Q129.0 208.0 129.0 212.0V400Z" fill="#257de0"><title>bench512, Base: 136.2 tok/s</title></path>
+<text x="117.0" y="202.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">136.2</text>
+<path d="M151.0 400V217.7Q151.0 213.7 155.0 213.7H171.0Q175.0 213.7 175.0 217.7V400Z" fill="#f47230"><title>bench512, Tuned: 132.1 tok/s</title></path>
+<text x="163.0" y="207.7" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">132.1</text>
+<path d="M197.0 400V150.8Q197.0 146.8 201.0 146.8H217.0Q221.0 146.8 221.0 150.8V400Z" fill="#00b894"><title>bench512, Stage 3: 179.6 tok/s</title></path>
+<text x="209.0" y="140.8" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">179.6</text>
+<text x="163.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">bench512</text>
+<text x="163.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">warm run</text>
+<path d="M303.0 400V237.9Q303.0 233.9 307.0 233.9H323.0Q327.0 233.9 327.0 237.9V400Z" fill="#257de0"><title>32k, Base: 117.8 tok/s</title></path>
+<text x="315.0" y="227.9" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">117.8</text>
+<path d="M349.0 400V260.7Q349.0 256.7 353.0 256.7H369.0Q373.0 256.7 373.0 260.7V400Z" fill="#f47230"><title>32k, Tuned: 101.6 tok/s</title></path>
+<text x="361.0" y="250.7" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">101.6</text>
+<path d="M395.0 400V235.1Q395.0 231.1 399.0 231.1H415.0Q419.0 231.1 419.0 235.1V400Z" fill="#00b894"><title>32k, Stage 3: 119.8 tok/s</title></path>
+<text x="407.0" y="225.1" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">119.8</text>
+<text x="361.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">32k</text>
+<text x="361.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">32k context</text>
+<path d="M501.0 400V261.6Q501.0 257.6 505.0 257.6H521.0Q525.0 257.6 525.0 261.6V400Z" fill="#257de0"><title>197k, Base: 101.0 tok/s</title></path>
+<text x="513.0" y="251.6" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">101.0</text>
+<text x="559.0" y="394.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">n/a</text>
+<path d="M593.0 400V206.5Q593.0 202.5 597.0 202.5H613.0Q617.0 202.5 617.0 206.5V400Z" fill="#00b894"><title>197k, Stage 3: 140.1 tok/s</title></path>
+<text x="605.0" y="196.5" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">140.1</text>
+<text x="559.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">197k</text>
+<text x="559.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">600-token decode</text>
+<path d="M699.0 400V324.8Q699.0 320.8 703.0 320.8H719.0Q723.0 320.8 723.0 324.8V400Z" fill="#257de0"><title>197k-71, Base: 56.2 tok/s</title></path>
+<text x="711.0" y="314.8" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">56.2</text>
+<path d="M745.0 400V269.6Q745.0 265.6 749.0 265.6H765.0Q769.0 265.6 769.0 269.6V400Z" fill="#f47230"><title>197k-71, Tuned: 95.3 tok/s</title></path>
+<text x="757.0" y="259.6" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">95.3</text>
+<path d="M791.0 400V196.3Q791.0 192.3 795.0 192.3H811.0Q815.0 192.3 815.0 196.3V400Z" fill="#00b894"><title>197k-71, Stage 3: 147.3 tok/s</title></path>
+<text x="803.0" y="186.3" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">147.3</text>
+<text x="757.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">197k-71</text>
+<text x="757.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">71-token decode*</text>
+<text x="28.0" y="462.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">n/a: not measured.</text>
+<text x="28.0" y="480.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">* The green 197k-71 bar is a Phase 2 build of this fork (run R6), the last one measured with that script.</text>
+</svg>

@@ -144,8 +144,6 @@ constexpr uint32_t kPBN = kPWW * kPTW * 16, kPBM = kPWA * kPTA * 16;   // weight
 constexpr uint32_t kPWaves = kPWW * kPWA;
 constexpr uint32_t kPFK = 64;
 static_assert(kPBN == kBlock, "a block's weight rows are one scale row");
-// Activation bands per raster group of the prefill tile; see the kernel's grouping.
-constexpr uint32_t kGroupM = 8;
 /* The LDS the body's activation staging holds, which a `begin` hook may borrow. */
 constexpr uint32_t kPrefillLds = 2u * kPBM * (kPFK + 8u);
 
@@ -179,7 +177,7 @@ constexpr uint32_t kPrefillLds = 2u * kPBM * (kPFK + 8u);
 //     A conditional load joins two paths with different counts and the compiler waits for zero;
 //   - the LDS-only barrier (lds_barrier) instead of __syncthreads: +1%; the latter's release waits
 //     for every outstanding load, the weight prefetch included;
-//   - kGroupM 8 instead of 16: +1-3%; 4 ties 8.
+//   - `group_m` 8 instead of 16: +1-3%; 4 ties 8 (and is a 16-WGP card's, see r4d_group_m).
 // Measured and rejected:
 //   - 2 x 4 waves of 4 weight x 2 activation tiles (half the LDS reads, twice the weight bytes
 //     through the vector cache): 3-5% slower;
@@ -236,7 +234,7 @@ template <bool I8, int RB, class Pre, bool ROWF = false, uint32_t SB = kBlock, b
 __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa, const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
+    uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, uint32_t group_m, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
     uint32_t w_ld = 0) {
     static_assert(!ROWM || (I8 && RB == 0 && !ROWF && SB == kBlock),
@@ -257,17 +255,17 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const uint32_t ww = wave % kPWW, wa = wave / kPWW;
 
-    // The grid runs in groups of kGroupM activation bands. Blocks dispatch in flattened-id order;
-    // with the plain x-fastest grid the activation is read once per 128 weight rows, which halves
-    // the rate once it exceeds the 64 MB MALL. Within a group the bands stay cached across the N
-    // sweep and the weight is read once per group. With kGroupM bands or fewer the plain order is
-    // used and the division skipped.
+    // The grid runs in groups of group_m activation bands (r4d_group_m). Blocks dispatch in
+    // flattened-id order; with the plain x-fastest grid the activation is read once per 128 weight
+    // rows, which halves the rate once it exceeds the last level cache (64 MB on the R9700). Within
+    // a group the bands stay cached across the N sweep and the weight is read once per group. With
+    // group_m bands or fewer the plain order is used and the division skipped.
     uint32_t bm = blockIdx.x, bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gridDim.y;
+    if (gridDim.x > group_m) {
+        const uint32_t per = group_m * gridDim.y;
         const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
-        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        const uint32_t first = (lin / per) * group_m, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, group_m);
         bm = first + r % gm;
         bn = r / gm;
     }
@@ -477,8 +475,9 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 }
 
 
-// Blocks the split aims for. A fixed tuning default, not derived from the CU count: `ksplit` sets
-// the order K partials are summed in, so deriving it would make output depend on the card.
+// Waves the split aims for on the R9700; split_target() halves it on a card of 16 WGPs or fewer.
+// `ksplit` sets the order K partials are summed in, so the two differ in an output's last bits:
+// one value for every card of 32 WGPs, and RADIANCE_GFX1200_TUNE=0 where unlike cards must agree.
 //
 // `gx * mw` is N/16, so the rule depends on N alone. A target of 512 leaves the attention
 // projections (4096-5120 rows) at ~60% of their split speed; 256 leaves the 2048-3072-row
@@ -487,6 +486,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 // its benefit does not, so a wider band wants a lower target, and 128 is already below every trunk
 // grid. Do not re-sweep it.
 constexpr uint32_t kSplitTarget = 128u;
+inline uint32_t split_target() { return r4d_card_scaled(kSplitTarget); }
 /* A lower target at M > 8 would split N = 512 (the attention k/v projections) three ways instead
  * of four and save ~0.1 ms per step in the engine, but a split repartitions K, which changes the
  * emitted text at M > 8 (short prefill chunks). Not worth the output change.
@@ -1169,9 +1169,9 @@ __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-                             uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld) {
+                             uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, uint32_t group_m) {
     gemm_8a8_prefill_body<I8, RB, PrefillPlain, false, SB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld,
-                                                          sw_ld, PrefillPlain{});
+                                                          sw_ld, group_m, PrefillPlain{});
 }
 
 constexpr uint32_t kMaxCtr = 8192;
@@ -1201,7 +1201,8 @@ unsigned int* split_ctr(RadStream s, const void* out) {
 //     weight at M = 64 (served from cache, but it is the drop from 586 to 460 GB/s on gate_up).
 //     MW = 8 halves it at the same N/16 waves. The crossover is where NT leaves 1.
 //   - M > 32 and N >= 2048: MW = 16 (FM = 256, legal because the fold reads the weight scale per
-//     wave). Halves the re-read again; narrower N would leave too few blocks for 32 WGPs.
+//     wave). Halves the re-read again; narrower N would leave too few blocks for 32 WGPs. That
+//     is four waves a WGP, so a 16-WGP card takes it from N = 1024.
 //
 // Token tiles NT = ceil(M/16), including 3: rounding 33..48 up to a 64-token tile would spend
 // three-eighths of the work at M = 40 on padding.
@@ -1220,7 +1221,7 @@ std::atomic<uint32_t> g_mw_force{0u};
 uint32_t narrow_mw(uint32_t n, uint32_t m) {
     uint32_t mw = 4u;
     if (m > 16u && (n % 128u) == 0u) mw = 8u;
-    if (m > 32u && n >= 2048u && (n % 256u) == 0u) mw = 16u;
+    if (m > 32u && n >= r4d_card_scaled(2048u) && (n % 256u) == 0u) mw = 16u;
     /* Regrouping the same waves into more or fewer blocks (e.g. N = 2560: 40 blocks at MW 4) is
      * slower both ways: the cost is per-block work (activation re-read, scale plane, prologue), not
      * scheduling balance. */
@@ -1259,12 +1260,13 @@ inline uint32_t narrow_fk(uint32_t K) { return (K % kFKNarrow == 0u) ? kFKNarrow
  * reference, so the two sum their K partials in one order and compare to the byte. */
 std::atomic<uint32_t> g_split_waves_force{0u};
 
+constexpr uint32_t kShortSplitM = 40u;   // the rows to which a narrow weight always splits
 // The split, given the narrow grid. Shared by the scratch query and the launch so they agree on the
 // number of partial planes. `short_unsplit` is the `gemm_nt_q_short` row's opt-in (see below).
-// `target` is the waves the split aims for: kSplitTarget for the fp8a8 and i8a8 tiles; the IQR
+// `target` is the waves the split aims for: split_target() for the fp8a8 and i8a8 tiles; the IQR
 // narrow tile (r4d_gemm_iqr.hip), whose waves decode before they multiply, asks for more.
 uint32_t narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck_out,
-                       bool short_unsplit = false, uint32_t target = kSplitTarget) {
+                       bool short_unsplit = false, uint32_t target = split_target()) {
     *ck_out = 0;
     if (const uint32_t f = g_split_waves_force.load(std::memory_order_relaxed)) target = f;
     const uint32_t mw = narrow_mw(N, M);
@@ -1277,8 +1279,9 @@ uint32_t narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck_out,
      * wins. Unsplit changes the order these outputs are summed in, so a k/v row at 41..64 tokens
      * differs from the split result in its last bits; the rows are as exact either way. Hence an
      * opt-in: only `gemm_nt_q_short`, whose declaration the model owns, takes it, and every other
-     * caller keeps the split and its bits. */
-    if (short_unsplit && N <= 512u && M > 40u && K <= 5120u) return 1;
+     * caller keeps the split and its bits. A card of 16 WGPs or fewer, the kind those numbers are
+     * from, takes it in every call; m16_scratch allows for the rows below 41 that still split. */
+    if ((short_unsplit || r4d_small_card()) && N <= 512u && M > kShortSplitM && K <= 5120u) return 1;
     const uint32_t want = (target + gx * mw - 1) / (gx * mw);
     uint32_t ckw = ((K / want) + kBlock - 1u) / kBlock * kBlock;
     if (ckw < kBlock) ckw = kBlock;
@@ -1339,10 +1342,16 @@ extern "C" void r4d_gemm_fp8a8_pin_nt(int nt) {
 // slice's outputs are then the linear's to the bit.
 static long m16_scratch(int M, int K, int N, int split_n, bool short_unsplit = false) {
     if (M <= 0 || K <= 0 || N <= 0 || M > r4d_gemm_fp8a8_nt_m16_max_m()) return 0;
-    uint32_t ck = 0;
-    const uint32_t k2 = narrow_ksplit((uint32_t)(split_n > 0 ? split_n : N), (uint32_t)K,
-                                      (uint32_t)M, &ck, short_unsplit);
-    return k2 > 1 ? (long)k2 * M * N * (long)sizeof(float) : 0;
+    auto bytes = [&](int m) -> long {
+        uint32_t ck = 0;
+        const uint32_t k2 = narrow_ksplit((uint32_t)(split_n > 0 ? split_n : N), (uint32_t)K,
+                                          (uint32_t)m, &ck, short_unsplit);
+        return k2 > 1 ? (long)k2 * m * N * (long)sizeof(float) : 0;
+    };
+    /* M is a band's upper bound. Where the band's top runs unsplit and its lower rows split
+     * (narrow_ksplit's short rule), the most any of them needs is at the last row that splits. */
+    const long top = bytes(M);
+    return top || M <= (int)kShortSplitM ? top : bytes((int)kShortSplitM);
 }
 extern "C" long r4d_gemm_fp8a8_nt_m16_scratch(int M, int K, int N) {
     return m16_scratch(M, K, N, 0);
@@ -1526,7 +1535,7 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
                             dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
                             (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
                             (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
-                            (uint32_t)sw_ld);
+                            (uint32_t)sw_ld, r4d_group_m());
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? 0 : -6;
 }
 

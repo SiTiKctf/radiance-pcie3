@@ -49,8 +49,14 @@ constexpr uint32_t kWave = 32, kBlock = 128, kFK = 256;
  * each unit and transposes it through LDS before its WMMA steps, so a weight N = 5120 rows wide
  * (down, the attention and delta-net outputs: 320 waves) left unsplit keeps about one wave a SIMD
  * and stalls on its own decode. At 8 tokens, 2 / 4 / 6 bits: down (K = 8704) 74 -> 54 / 56 / 66 us,
- * the outputs (K = 3072) 29 -> 24 / 25 / 30 us; 1024 and more lose on the outputs. */
+ * the outputs (K = 3072) 29 -> 24 / 25 / 30 us; 1024 and more lose on the outputs. Halved on a card
+ * of 16 WGPs or fewer; RADIANCE_IQR_SPLIT_WAVES names another. The scratch hook and the launch
+ * both ask iqr_split_waves(). */
 constexpr uint32_t kIqrSplitWaves = 512;
+inline uint32_t iqr_split_waves() {
+    static const long env = r4d_env_int("RADIANCE_IQR_SPLIT_WAVES", 0, 1, 1 << 16);
+    return env ? (uint32_t)env : r4d_card_scaled(kIqrSplitWaves);
+}
 
 /* The forms are built in kIqrParts units, each this file under its own R4D_IQR_PART (the
  * r4d_gemm_iqr_p<k>.hip wrappers; this unit is part 0), so their kernels compile in parallel. A
@@ -870,15 +876,15 @@ __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                         uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld,
-                        uint32_t sa_ld, uint32_t sw_ld) {
+                        uint32_t sa_ld, uint32_t sw_ld, uint32_t group_m) {
     if constexpr (F::SC == kRowF32) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint8_t* const sb = pre.c.S;
         gemm_8a8_prefill_body<0, IqrPre<F>, true>(
-            A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre, (const float*)sb,
+            A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, group_m, pre, (const float*)sb,
             (const float*)(sb + cf_off(f, N, K)));
     } else {
-        gemm_8a8_prefill_body<RB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre);
+        gemm_8a8_prefill_body<RB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, group_m, pre);
     }
 }
 
@@ -1065,7 +1071,7 @@ int m64_launch(const Operands& g, void* scratch, long long scratch_bytes, int sp
     const uint32_t gx = (N + mw * 16u - 1) / (mw * 16u);
     uint32_t ck = 0;
     uint32_t ksplit = r4d_8a8_narrow_ksplit(split_n > 0 ? (uint32_t)split_n : N, K, M, &ck,
-                                            kIqrSplitWaves);
+                                            iqr_split_waves());
     const long long need = ksplit > 1 ? (long long)ksplit * M * N * 4 : 0;
     if (need && (!scratch || scratch_bytes < need)) { ksplit = 1; ck = 0; }
     const uint32_t nt = M > 48 ? 4u : M > 32 ? 3u : M > 16 ? 2u : 1u;
@@ -1134,7 +1140,7 @@ int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadS
     rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, rb_>), grid, dim3(kPWaves * kWave), 0, pre,     \
                   (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, \
                   ws, (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N,          \
-                  (uint32_t)g.a_ld, (uint32_t)g.sa_ld, (uint32_t)g.nkb)
+                  (uint32_t)g.a_ld, (uint32_t)g.sa_ld, (uint32_t)g.nkb, r4d_group_m())
     /* F's own lrb is the word's (kernel_word keeps it), so one tile form is built a form. */
     if constexpr (F::LRB >= 5) R4D_IQR_PF(32);
     else if constexpr (F::LRB >= 3) R4D_IQR_PF(8);
@@ -1152,9 +1158,10 @@ extern "C" int64_t r4d_rad_gemm_iqr_m64_scratch(const RadArgs* a) {
     if (M < 1 || N < 1 || K < 1 || M > 64) return 0;
     uint32_t ck = 0;
     const uint32_t k2 = r4d_8a8_narrow_ksplit((uint32_t)(sn > 0 ? sn : N), (uint32_t)K,
-                                              (uint32_t)M, &ck, kIqrSplitWaves);
+                                              (uint32_t)M, &ck, iqr_split_waves());
     return k2 > 1 ? (int64_t)k2 * M * N * 4 : 0;
 }
+extern "C" int r4d_gemm_iqr_split_waves(void) { return (int)iqr_split_waves(); }
 #endif
 
 #define R4D_IQR_CAT2(a, b) a##b

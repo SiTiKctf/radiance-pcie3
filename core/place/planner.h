@@ -267,6 +267,13 @@ public:
      * ring (the cost of offload). Reported separately from the tier totals. */
     int64_t slab_overhead = 0;
 
+    /* --copyless-residents with room for only some residents' host copies: the coldest-ranked
+     * residents hold them and `copy_unfunded` do not (RADIANCE_PARTIAL_COPYLESS). The mover then
+     * hands a hot resident's copy to a demotion that finds the pool full (Mover::spare_copy).
+     * False when every resident has a copy, which is the full copyless model unchanged. */
+    bool    partial_copyless = false;
+    int64_t copy_funded = 0, copy_unfunded = 0;
+
     /* What did not fit. `notes` holds whole-plan statements ("the budget is 3 GiB short");
      * `unfit` holds per-unit misfits aggregated by class and reason, so hundreds of stranded
      * experts print as one line (spec §16). */
@@ -284,6 +291,24 @@ public:
      * pool totals, and what did not fit. */
     std::string report(const Program& p) const;
 };
+
+/* An integer environment knob of the placement layer: `def` when unset, empty or not a number. */
+int64_t place_env(const char* name, int64_t def);
+
+/* RADIANCE_STAGE_RING_MB: the prefill staging ring's size in bytes, clamped to 128..768 MiB, or 0
+ * (the default) for the budget's own. */
+int64_t stage_ring_override();
+
+/* The split after the ring goes from `stage` to `want` bytes with the card's total unchanged, so
+ * the headroom is too. A larger ring is paid for by the experts while they stay at or above their
+ * host-pool floor, else by the cache while it keeps `kv_one`; a smaller one gives its room to the
+ * experts. `ok` false means neither can pay and nothing changes. */
+struct StageRingSplit {
+    bool    ok = false;
+    int64_t stage = 0, weights_mib = 0, kv_mib = 0;
+};
+StageRingSplit stage_ring_split(int64_t want, int64_t stage, int64_t experts, int64_t expert_floor,
+                                int64_t weights_mib, int64_t kv_mib, int64_t kv_one);
 
 /* ------------------------------------------------------------------ the planner */
 struct PlannerInput {

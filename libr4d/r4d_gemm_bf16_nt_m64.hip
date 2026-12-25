@@ -488,9 +488,10 @@ __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_narrow_n_kernel(
 
 static inline dim3 m64_cliff_grid(uint32_t gx, uint32_t gy, uint32_t wpb, bool chain) {
   if (chain) return dim3(gx, gy);
+  const uint32_t cliff = r4d_cliff_waves();
   auto clear = [&](uint32_t x, uint32_t y) {
-    const uint64_t w = (uint64_t)x * y * wpb % kR4dCliffWaves;
-    return w != 0 && w <= kR4dCliffWaves - kR4dCliffWindow;
+    const uint64_t w = (uint64_t)x * y * wpb % cliff;
+    return w != 0 && w <= cliff - kR4dCliffWindow;
   };
   if (clear(gx, gy)) return dim3(gx, gy);
   if (gy > 1u && gy < 65535u) {

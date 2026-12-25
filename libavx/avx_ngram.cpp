@@ -65,7 +65,8 @@
 namespace {
 
 /* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over an 80 MiB
- * cache and the set words over 4 MiB, so each is an L3 or DRAM miss. */
+ * cache and the set words over 4 MiB (more under RADIANCE_PLE_CACHE_MB), so each is an L3 or DRAM
+ * miss. */
 constexpr long long kPrefetchRows = 8;
 
 /* One read of a row's aligned span: row m of the call, its key, and its cache slot (-1: decoded
@@ -207,6 +208,30 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
     return a;
 }
 
+/* RADIANCE_PLE_CACHE_MB: the MiB one row cache may take, 0 for the stock size (also when unset or
+ * not a number). Values outside 64..2048 are clamped. Read once, so it warns at most once. */
+long long ple_cache_mb() {
+    static const long long mb = []() -> long long {
+        constexpr long long kMin = 64, kMax = 2048;
+        const char* e = std::getenv("RADIANCE_PLE_CACHE_MB");
+        if (!e || !*e) return 0;
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);   /* saturates, so an overflow clamps */
+        if (end == e || *end || v < 0) {
+            std::fprintf(stderr, "libavx: RADIANCE_PLE_CACHE_MB=%s is not a size in MiB; ignored\n",
+                         e);
+            return 0;
+        }
+        if (v == 0) return 0;
+        const long long c = std::clamp(v, kMin, kMax);
+        if (c != v)
+            std::fprintf(stderr, "libavx: RADIANCE_PLE_CACHE_MB=%s is outside %lld..%lld; using "
+                         "%lld\n", e, kMin, kMax, c);
+        return c;
+    }();
+    return mb;
+}
+
 /* ============================== the row cache ==============================
  *
  * Set-associative: a row's key (its byte offset in the file) hashes to a set of kWays slots; a slot
@@ -221,13 +246,17 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
  * never fails a reader's check); LOADING slots are never victims.
  *
  * A set's eight words are one 64-byte line. The arrays are anonymous mappings, so memory is
- * committed only as slots fill. */
+ * committed only as slots fill.
+ *
+ * The slot count is a power of two fixed at creation: kStockRows, or what RADIANCE_PLE_CACHE_MB
+ * has room for (rows_for). */
 struct RowCache {
-    static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 19;
+    static constexpr int      kWays      = 8;
+    static constexpr uint64_t kStockRows = 1ull << 19;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
     long long              n        = 0;
+    uint64_t               rows     = 0;    /* slots: a power of two, at least kWays */
     uint64_t               set_mask = 0;
     std::atomic<uint64_t>* word     = nullptr;
     std::atomic<uint8_t>*  ref      = nullptr;
@@ -236,11 +265,58 @@ struct RowCache {
     std::atomic<uint32_t>  published{0};    /* bumped (and waited on) as each batch lands */
     std::atomic<uint32_t>  waiters{0};      /* threads currently blocked in wait_published() */
 
+    /* Totals for the line printed at destruction, added to once per call (Tally) and on a line of
+     * their own, away from the fields every lookup reads. */
+    alignas(64) std::atomic<uint64_t> lookups{0};   /* rows gathered, padding excluded */
+    std::atomic<uint64_t>  hits{0};                 /* of those, READY when first looked up */
+    std::atomic<uint64_t>  direct_reads{0};         /* rows read from the file, read-ahead included */
+
+    /* One call's counts, added to the cache's totals when the call returns, however it does. */
+    struct Tally {
+        RowCache& rc;
+        uint64_t  lookups = 0, hits = 0, direct_reads = 0;
+        explicit Tally(RowCache& c) : rc(c) {}
+        Tally(const Tally&) = delete;
+        Tally& operator=(const Tally&) = delete;
+        ~Tally() {
+            if (lookups)      rc.lookups.fetch_add(lookups, std::memory_order_relaxed);
+            if (hits)         rc.hits.fetch_add(hits, std::memory_order_relaxed);
+            if (direct_reads) rc.direct_reads.fetch_add(direct_reads, std::memory_order_relaxed);
+        }
+    };
+
+    /* Bytes a cache of `rows` slots of `n`-byte rows maps: the rows, their words and reference
+     * bits, and a CLOCK hand per set. */
+    static uint64_t bytes_for(uint64_t rows, long long n) {
+        return rows * ((uint64_t)n + sizeof(std::atomic<uint64_t>) + sizeof(std::atomic<uint8_t>)) +
+               rows / kWays * sizeof(std::atomic<uint8_t>);
+    }
+
+    /* Slots for `n`-byte rows: the largest power of two whose arrays all fit in `mb` MiB (at least
+     * one set), or the stock count for 0. */
+    static uint64_t rows_for(long long n, long long mb) {
+        if (mb <= 0) return kStockRows;
+        const uint64_t target = (uint64_t)mb << 20;
+        uint64_t r = kWays;
+        while (bytes_for(r * 2, n) <= target) r *= 2;
+        return r;
+    }
+
     ~RowCache() {
-        if (word) ::munmap(word, kRows * sizeof(std::atomic<uint64_t>));
-        if (ref)  ::munmap(ref,  kRows * sizeof(std::atomic<uint8_t>));
-        if (hand) ::munmap(hand, (kRows / kWays) * sizeof(std::atomic<uint8_t>));
-        if (data) ::munmap(data, kRows * (size_t)n);
+        if (const uint64_t l = lookups.load(std::memory_order_relaxed)) {
+            /* A plugin has no access to the engine's log, so this goes to stderr like the file's
+             * other messages. */
+            std::fprintf(stderr, "libavx: n-gram row cache: %.1f MiB (%llu rows of %lld bytes), "
+                         "%llu lookups, %.1f%% hits, %llu direct reads\n",
+                         (double)bytes_for(rows, n) / (1 << 20), (unsigned long long)rows, n,
+                         (unsigned long long)l,
+                         100.0 * (double)hits.load(std::memory_order_relaxed) / (double)l,
+                         (unsigned long long)direct_reads.load(std::memory_order_relaxed));
+        }
+        if (word) ::munmap(word, rows * sizeof(std::atomic<uint64_t>));
+        if (ref)  ::munmap(ref,  rows * sizeof(std::atomic<uint8_t>));
+        if (hand) ::munmap(hand, (rows / kWays) * sizeof(std::atomic<uint8_t>));
+        if (data) ::munmap(data, rows * (size_t)n);
     }
 
     /* Dekker-ordered publish/wait so notify_all() (futex wake syscall) is skipped when nobody
@@ -364,11 +440,12 @@ struct OpenFile {
             if (c->n == n) return c;
         auto c = std::make_shared<RowCache>();
         c->n        = n;
-        c->set_mask = RowCache::kRows / RowCache::kWays - 1;
-        c->word     = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
-        c->ref      = anon_array<std::atomic<uint8_t>>(RowCache::kRows);
-        c->hand     = anon_array<std::atomic<uint8_t>>(RowCache::kRows / RowCache::kWays);
-        c->data     = anon_array<uint8_t>(RowCache::kRows * (size_t)n);
+        c->rows     = RowCache::rows_for(n, ple_cache_mb());
+        c->set_mask = c->rows / RowCache::kWays - 1;
+        c->word     = anon_array<std::atomic<uint64_t>>(c->rows);
+        c->ref      = anon_array<std::atomic<uint8_t>>(c->rows);
+        c->hand     = anon_array<std::atomic<uint8_t>>(c->rows / RowCache::kWays);
+        c->data     = anon_array<uint8_t>(c->rows * (size_t)n);
         if (!c->word || !c->ref || !c->hand || !c->data) return nullptr;
         caches.push_back(c);
         return c;
@@ -403,7 +480,8 @@ struct TableFile {
     const uint8_t*             hi    = nullptr;
     long long                  off   = 0;
     std::shared_ptr<OpenFile>  file;
-    /* Lock-free fast cache for this mapping's single row width (owned by `file->caches`). */
+    /* Lock-free fast path to the last row width's cache (owned by `file->caches`). The two are
+     * stored separately, so a reader also checks the cache's own width. */
     mutable std::atomic<long long> cached_rb{0};
     mutable std::atomic<RowCache*> cached_rc{nullptr};
 
@@ -413,7 +491,7 @@ struct TableFile {
     RowCache* row_cache_fast(long long n) const {
         if (!file) return nullptr;
         if (cached_rb.load(std::memory_order_relaxed) == n)
-            if (RowCache* c = cached_rc.load(std::memory_order_acquire)) return c;
+            if (RowCache* c = cached_rc.load(std::memory_order_acquire); c && c->n == n) return c;
         std::shared_ptr<RowCache> sp = file->cache_for(n);
         if (!sp) return nullptr;
         RowCache* raw = sp.get();
@@ -789,8 +867,8 @@ std::atomic<uint64_t> g_rows_read{0};
 /* Reads `reads[0, total)` through the ring in batches: rows with a slot are copied into the cache
  * and published READY; rows without one are decoded directly into their output rows. On a failed
  * read, every unpublished claim is released (word back to EMPTY) so no thread waits on it. */
-int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
-                     const SpanRead* reads, size_t total, long long n, long long ne,
+int read_and_publish(const TableFile& tf, RowCache& rc, RowCache::Tally& tally, ReadRing& rr,
+                     Gather& g, const SpanRead* reads, size_t total, long long n, long long ne,
                      avx::RowDecode decode, const avx::DecodeTab* lut, uint16_t* out, long long x_ld) {
     const long long A      = tf.align();
     const long long stride = ((n + A - 1) / A + 1) * A;
@@ -806,6 +884,7 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             return rs;
         }
         g_rows_read.fetch_add(cnt, std::memory_order_relaxed);
+        tally.direct_reads += cnt;
         g.bsrc.clear();
         g.bdst.clear();
         g.bdm.clear();
@@ -862,6 +941,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     Gather& g = gather_state();
     const uint64_t me = owner_tag();
     if (!me) return RAD_E_UNSUPPORTED;
+    RowCache::Tally tally(rc);
     const long long M = q.M, n = q.row_bytes, ne = q.n_embd, x_ld = q.x_ld;
     const long long base = tf.off + (long long)(q.tab - tf.lo);
     auto row_of = [&](long long m) { return (long long)q.ids[m] - q.voff; };
@@ -918,6 +998,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
             std::memset(q.out + m * x_ld, 0, (size_t)ne * sizeof(uint16_t));
             continue;
         }
+        ++tally.lookups;
         if (m % share == q.rank % share) { claim(m); continue; }
         const uint64_t key = key_of(m);
         int64_t s = -1;
@@ -932,6 +1013,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
             g.later.push_back(m);
         }
     }
+    tally.hits = g.src.size();   /* so far `hit` alone has added to it */
     /* Scope UrgentReads strictly around this thread's own disk reads -- never across
      * rc.wait_published() below -- so gather_ondemand() can never hold g_urgent_reads > 0 while
      * waiting on a slot owned by AheadReader::run() / stream_publish(). */
@@ -945,8 +1027,8 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
                 for (long long m : g.later) claim(m);
             }
             if (g.reads.empty()) continue;
-            const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
-                                            decode, lut, q.out, x_ld);
+            const int rs = read_and_publish(tf, rc, tally, rr, g, g.reads.data(), g.reads.size(),
+                                            n, ne, decode, lut, q.out, x_ld);
             if (rs != RAD_OK) return rs;
             /* The claimed rows were published into the cache, not decoded: decode them from it. */
             for (const SpanRead& r : g.reads) {
@@ -999,8 +1081,8 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     g.reads.clear();
     for (long long m : g.again) g.reads.push_back({m, key_of(m), -1});
     const UrgentReads urgent_again;
-    return read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne, decode, lut,
-                            q.out, x_ld);
+    return read_and_publish(tf, rc, tally, rr, g, g.reads.data(), g.reads.size(), n, ne, decode,
+                            lut, q.out, x_ld);
 }
 
 /* out[m] = decoded row ids[m] - voff for every m < M, through the cache: find or claim each row
@@ -1015,6 +1097,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     Gather& g = gather_state();
     const uint64_t me = owner_tag();
     if (!me) return RAD_E_UNSUPPORTED;
+    RowCache::Tally tally(rc);
     /* `n` is a row's bytes (cache and file offsets); `ne` its elements (decode and padding). */
     const long long M = q.M, n = q.row_bytes, ne = q.n_embd, x_ld = q.x_ld;
     const long long base = tf.off + (long long)(q.tab - tf.lo);
@@ -1041,13 +1124,15 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         const RowCache::Found f = rc.find_or_claim(key, me, &s);
         g.slot[m] = s;
         g.kind[m] = (uint8_t)f;
+        ++tally.lookups;
+        tally.hits += f == RowCache::HIT;
         if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
         else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
         else if (f == RowCache::THEIRS) g.waits.push_back(m);
     }
 
-    int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne, decode, lut,
-                              q.out, x_ld);
+    int rs = read_and_publish(tf, rc, tally, rr, g, g.reads.data(), g.reads.size(), n, ne, decode,
+                              lut, q.out, x_ld);
     if (rs != RAD_OK) return rs;
 
     /* Wait for rows other threads claimed to turn READY. `published` is read before the words, so
@@ -1097,8 +1182,8 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     if (g.again.empty()) return RAD_OK;
     g.reads.clear();
     for (long long m : g.again) g.reads.push_back({m, key_of(m), -1});
-    return read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne, decode, lut,
-                            q.out, x_ld);
+    return read_and_publish(tf, rc, tally, rr, g, g.reads.data(), g.reads.size(), n, ne, decode,
+                            lut, q.out, x_ld);
 }
 
 /* ============================== the reader that runs a step ahead ==============================
@@ -1115,7 +1200,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
  * the reader finds unclaimed rows and reads them itself.
  *
  * Each id is handed over once, and only as far ahead as the cache can hold it. A call hands over
- * at most kAheadRows ids, a quarter of the cache, so a row read ahead is still there when its chunk
+ * at most ahead_rows ids, a quarter of the cache, so a row read ahead is still there when its chunk
  * gathers it. Each step's list is the previous one moved on by the chunk just gathered, so only the
  * ids past the end of the previous list are new; both ranks hand over the same list, and a repeated
  * list adds nothing. A list that does not continue the previous one (another request's prompt)
@@ -1127,7 +1212,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
  * the next call reads those rows itself. The reader is detached and never destroyed. */
 
 /* Ids of the following prompt a call hands over, at most: a quarter of the cache. */
-constexpr long long kAheadRows = (long long)(RowCache::kRows / 4);
+inline long long ahead_rows(const RowCache& rc) { return (long long)(rc.rows / 4); }
 
 /* Keys per reader job, about two ring batches: a job's claims are promises a consuming gather may
  * wait on, so it stays short. */
@@ -1145,6 +1230,7 @@ constexpr size_t kReaderBatch = 128;
  * batches). On a failed read every unpublished claim is released. */
 int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                    const SpanRead* reads, size_t total, long long n, size_t depth) {
+    RowCache::Tally tally(rc);
     const long long A      = tf.align;
     const long long stride = ((n + A - 1) / A + 1) * A;
     if (depth > rr.entries) depth = rr.entries;
@@ -1178,6 +1264,7 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
             landed[i] = 1;
             g_rows_read.fetch_add(1, std::memory_order_relaxed);
+            ++tally.direct_reads;
             rc.notify_published();
         }
         if (status != RAD_OK) {
@@ -1252,6 +1339,7 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
         if (got) {
             g_rows_read.fetch_add(got, std::memory_order_relaxed);
+            tally.direct_reads += got;
             rc.notify_published();
         }
     }
@@ -1279,7 +1367,7 @@ int stream_publish(const OpenFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
 constexpr int kShiftTries = 64;
 
 /* One table's following ids as last handed over: the table's cache and offset in the file, and
- * the list, clamped to kAheadRows. */
+ * the list, clamped to ahead_rows. */
 struct AheadStream {
     const OpenFile*      file = nullptr;
     const RowCache*      rc   = nullptr;
@@ -1421,7 +1509,7 @@ AheadReader* ahead_reader() {
 void read_ahead(const TableFile& tf, const std::shared_ptr<RowCache>& rc, const avx::RowGather& q) {
     if (!tf.file || !rc) return;
     const long long base = tf.off + (long long)(q.tab - tf.lo);
-    const long long na   = q.n_ahead < kAheadRows ? q.n_ahead : kAheadRows;
+    const long long na   = std::min<long long>(q.n_ahead, ahead_rows(*rc));
     const int32_t*  w    = q.ahead;
     /* Keys before the lock; a padding id has none. */
     constexpr uint64_t kPad = ~0ull;

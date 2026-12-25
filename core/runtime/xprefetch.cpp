@@ -2,11 +2,14 @@
 #include "ctx.h"
 #include "xp_state.h"
 #include "rad_internal.h"
+#include "plugin/registry.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cpuid.h>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <immintrin.h>
 #include <x86intrin.h>   // Clang keeps MONITORX/MWAITX here, not in immintrin.h
 #include <pthread.h>
@@ -40,6 +43,17 @@ constexpr uint64_t kXpMaxUnit = (uint64_t)64 << 20;
  * queue: its copies would land too late anyway, and an ever-growing queue would end up polling
  * marks already returned to the pool. */
 constexpr int64_t kXpBehind = 3;
+/* RADIANCE_XP_BEHIND overrides it, 1 to 8: a narrow link drains a list slowly, so a smaller bound
+ * drops late copies sooner. */
+int64_t xp_behind_max() {
+    static const int64_t n = [] {
+        const char* v = std::getenv("RADIANCE_XP_BEHIND");
+        char* end = nullptr;
+        const long x = v ? std::strtol(v, &end, 10) : 0;
+        return v && end != v ? std::clamp<int64_t>(x, 1, 8) : kXpBehind;
+    }();
+    return n;
+}
 /* Dispatches after a dropped request's mark before its signal may be reused; far more than the
  * pass that completes it. */
 constexpr int64_t kXpMarkHold = 4096;
@@ -68,6 +82,19 @@ constexpr uint32_t kXpMinJudged = 512;
 constexpr uint32_t kXpMinUsed   = 128;
 static_assert(kXpMinUsed <= (uint32_t)(kXpMinUse * kXpMinJudged), "would rest a window the share test passes");
 constexpr int64_t  kXpRest      = 8192;
+/* RADIANCE_XP_MIN_USE overrides kXpMinUse, 0.05 to 0.95. */
+double xp_min_use() {
+    static const double f = [] {
+        const char* v = std::getenv("RADIANCE_XP_MIN_USE");
+        char* end = nullptr;
+        const double x = v ? std::strtod(v, &end) : 0.0;
+        return v && end != v && x == x ? std::clamp(x, 0.05, 0.95) : kXpMinUse;
+    }();
+    return f;
+}
+/* kXpMinUsed, lowered with the share so that it still rests no window the share test passes (the
+ * static_assert above, for an override). */
+uint32_t xp_min_used() { return std::min(kXpMinUsed, (uint32_t)(xp_min_use() * kXpMinJudged)); }
 /* The serving thread's waits read the clock once every this many pauses (plus one, a mask): a
  * clock read is a system call on a host whose clocksource is not the TSC (HPET, ~1-2 us), which
  * read on every pause kept two cores in the kernel through every wait, while a timeout of 100 ms
@@ -139,7 +166,21 @@ void Ctx::xp_free(XpState& x) {
 /* At bringup, after placement has made its pinned pools: allocates everything, or nothing and logs
  * why the prefetch is off. */
 void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
+    /* The pools go to the kernel library too, whether or not the prefetch runs (RADIANCE_COLD_NT,
+     * libr4d/r4d.h). Plugins load RTLD_LOCAL, so the symbol is asked of each one's own handle. */
+    for (size_t i = 0; registry_ && i < registry_->plugins().size(); ++i) {
+        void* h = registry_->plugins()[i].handle;
+        void* f = h ? dlsym(h, "r4d_set_host_pool_ranges") : nullptr;
+        if (!f) continue;
+        reinterpret_cast<void (*)(const uint64_t*, const uint64_t*, int)>(f)(lo, hi, n);
+        if (const char* v = std::getenv("RADIANCE_COLD_NT"); v && !std::strcmp(v, "1"))
+            RAD_INFO("rank %d: RADIANCE_COLD_NT: %d host pool ranges given to the kernel library", rank_, n);
+    }
     if (xp_ || device_is_host() || route_.empty()) return;
+    if (const char* v = std::getenv("RADIANCE_XP_DISABLE"); v && std::atoi(v) > 0) {
+        RAD_INFO("rank %d: expert prefetch off: RADIANCE_XP_DISABLE is set", rank_);
+        return;
+    }
     if (!rad_xp_supported(device_)) {
         RAD_INFO("rank %d: expert prefetch off: the device backend has no DMA engine to spare for it",
                  rank_);
@@ -197,6 +238,9 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->thr = std::thread([this, xs] { xp_serve(*xs); });
     RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s", rank_, kXpSlots,
              humanb(ring).c_str());
+    if (xp_behind_max() != kXpBehind || xp_min_use() != kXpMinUse)
+        RAD_INFO("rank %d: expert prefetch: at most %lld lists behind, rests under %.0f%% of copies used",
+                 rank_, (long long)xp_behind_max(), 100.0 * xp_min_use());
     xp_ = std::move(x);
 }
 
@@ -304,7 +348,7 @@ void Ctx::xp_serve(XpState& x) {
                 bytes[i] = b->jobs[i].bytes;
             }
         }
-        if (!got || n == 0 || behind > kXpBehind) {
+        if (!got || n == 0 || behind > xp_behind_max()) {
             if (got && n > 0) ++x.dropped;
             if (r.mark) rad_ride_release(r.mark, r.ms, kXpMarkHold);
             continue;
@@ -371,8 +415,8 @@ void Ctx::xp_judge(XpState& x) {
         const uint32_t dc = copied - x.snap_copied, dr = routed - x.snap_routed;
         x.snap_copied = copied;
         x.snap_routed = routed;
-        const bool low_share = dc >= kXpMinJudged && (double)dr < kXpMinUse * (double)dc;
-        const bool few_used = dr < kXpMinUsed;
+        const bool low_share = dc >= kXpMinJudged && (double)dr < xp_min_use() * (double)dc;
+        const bool few_used = dr < xp_min_used();
         if (x.judge && (low_share || few_used)) {
             x.rest_until = x.passes + kXpRest;
             x.judge = false;
@@ -380,11 +424,11 @@ void Ctx::xp_judge(XpState& x) {
                 if (low_share)
                     RAD_INFO("rank %d: expert prefetch resting: the steps used %.0f%% of its last %u copies, under "
                              "the %.0f%% that pays for them; it measures again every %lld passes", rank_,
-                             100.0 * dr / dc, dc, 100.0 * kXpMinUse, (long long)kXpRest);
+                             100.0 * dr / dc, dc, 100.0 * xp_min_use(), (long long)kXpRest);
                 else
                     RAD_INFO("rank %d: expert prefetch resting: the steps used %u of its copies in the last %lld "
                              "predictions, under the %u that pay for its stream; it measures again every %lld "
-                             "passes", rank_, dr, (long long)kXpWindow, kXpMinUsed, (long long)kXpRest);
+                             "passes", rank_, dr, (long long)kXpWindow, xp_min_used(), (long long)kXpRest);
             }
         } else {
             x.judge = true;

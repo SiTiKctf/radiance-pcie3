@@ -1503,11 +1503,18 @@ void Engine::tiering_dispatch(Rank& r, int step) {
  * weight names the expert in the model's numbering. A checkpoint served directly has no such entry
  * and the map falls back to rank order. */
 int Engine::xstats_open() {
-    if (cfg_.expert_stats.empty()) return RAD_OK;
+    /* RADIANCE_EXPERT_PROFILE_SAVE=FILE: the same counts written once, at a clean stop, for a later
+     * --expert-profile. Only when serving: a diagnosis or a calibration run started in the server's
+     * environment would replace what the traffic taught with its own prompts. */
+    const char* const sv = std::getenv("RADIANCE_EXPERT_PROFILE_SAVE");
+    const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
+    const std::string save = sv && serving ? sv : "";
+    if (cfg_.expert_stats.empty() && save.empty()) return RAD_OK;
     const int n_layer = ranks_[0]->ctx.n_route_layers();
     if (n_layer <= 0) {
         RAD_WARN("--expert-stats: '%s' routes no experts; there is nothing to count and %s is not "
-                 "written", meta_.name ? meta_.name : "the model", cfg_.expert_stats.c_str());
+                 "written", meta_.name ? meta_.name : "the model",
+                 (cfg_.expert_stats.empty() ? save : cfg_.expert_stats).c_str());
         return RAD_OK;
     }
     constexpr int32_t kUnset = INT32_MIN, kClash = -3;
@@ -1541,7 +1548,7 @@ int Engine::xstats_open() {
     info.arch = meta_.arch_id ? meta_.arch_id : "";
     info.container = cfg_.model;
     xstats_ = std::make_unique<ExpertStats>();
-    if (const int st = xstats_->init(cfg_.expert_stats, map, std::move(info)); st < 0) {
+    if (const int st = xstats_->init(cfg_.expert_stats, map, std::move(info), 30.0, save); st < 0) {
         RAD_ERR("--expert-stats: cannot write %s", cfg_.expert_stats.c_str());
         xstats_.reset();
         return st;
@@ -1557,10 +1564,15 @@ int Engine::xstats_open() {
     for (const auto& [k, v] : how) hs += fmt("%s%d by %s", hs.empty() ? "" : ", ", v, k.c_str());
     int counting = 0;
     for (size_t ri = 0; ri < ranks_.size(); ++ri) counting += xstats_->tally((int)ri) != nullptr;
+    std::string where;
+    if (!cfg_.expert_stats.empty())
+        where = fmt("written to %s every 30 s and at shutdown", cfg_.expert_stats.c_str());
+    if (!save.empty())
+        where += fmt("%ssaved to %s at a clean shutdown for --expert-profile", where.empty() ? "" : ", ",
+                     save.c_str());
     RAD_INFO("expert stats: %d routed layers (up to %d experts; ids %s), counted on %d of %d "
-             "rank%s, written to %s every 30 s and at shutdown",
-             n_layer, (int)mx, hs.c_str(), counting, cfg_.tp, cfg_.tp == 1 ? "" : "s",
-             cfg_.expert_stats.c_str());
+             "rank%s, %s", n_layer, (int)mx, hs.c_str(), counting, cfg_.tp, cfg_.tp == 1 ? "" : "s",
+             where.c_str());
     xstats_->start();
     return RAD_OK;
 }
@@ -1570,7 +1582,8 @@ void Engine::xstats_close() {
     xstats_->stop();
     /* The banks of the last steps are still in the ring: drain each counting rank's stream, then
      * credit them. Not after a step-loop error, where a stream may never drain. */
-    if (loop_status_.load(std::memory_order_acquire) >= 0) {
+    const bool clean = loop_status_.load(std::memory_order_acquire) >= 0;
+    if (clean) {
         for (auto& r : ranks_) {
             XsTally* xs = xstats_->tally(r->index);
             if (!xs) continue;
@@ -1580,6 +1593,7 @@ void Engine::xstats_close() {
         if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     }
     (void)xstats_->write(true);
+    if (clean) (void)xstats_->save_profile();
 }
 
 /* ------------------------------------------------------------------ the rank thread */
@@ -3531,7 +3545,18 @@ int Engine::arena_step(const RadBatch* b) {
     const int level = arena_level(need);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
-    if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; }
+    arena_last_decode_ = !b->enc && b->phase == RAD_PHASE_DECODE;
+    /* The plan is this step's: only a decode step is ever issued ahead of its own. */
+    if (!b->enc && !arena_last_decode_) {
+        arena_mid_prefill_ = false;
+        for (const StepEntry& e : sched_.plan().e)
+            if (e.is_prefill && !e.produces_token) arena_mid_prefill_ = true;
+    }
+    if (arena_last_ >= arena_floor_) {
+        arena_floor_ = arena_last_;
+        arena_floor_ns_ = now;
+        arena_floor_prefill_ = !b->enc && !arena_last_decode_;
+    }
     /* Whether the next step continues a prompt, so the stager stages its first layers at this
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
@@ -3582,13 +3607,33 @@ int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_
 
 /* The arena loan grows only after large steps stop. A prefill is chunks with decode steps between,
  * and lending after every chunk would refill and recall the slab each time. So the floor (the
- * largest step seen) holds for two seconds after it was last reached, then falls to the latest
- * step's size. */
+ * largest step seen) holds for a while after it was last reached, then falls to the latest step's
+ * size.
+ *
+ * Two seconds while a prompt is unfinished. Once its last chunk has run nothing large is due, and
+ * holding on would leave the decode reading experts over the link that the arena has room for: the
+ * floor falls at the first decode step, or after 50 ms where a decode step set it (a load wavering
+ * between two levels). A prompt cancelled between chunks falls after the two seconds.
+ * RADIANCE_ARENA_HOLD_MS=N holds N ms whatever the step (2000 is the rule before this one).
+ *
+ * Scheduler::prefill_continues() cannot answer here: it reads an open step's plan, and this runs
+ * after the commit. arena_step notes the answer instead. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    static const long hold_ms = [] {
+        const char* v = std::getenv("RADIANCE_ARENA_HOLD_MS");
+        char* end = nullptr;
+        const long n = v ? std::strtol(v, &end, 10) : -1;
+        return v && end != v && n >= 0 ? std::min(n, (long)INT_MAX) : -1L;
+    }();
+    const uint64_t hold_ns = hold_ms >= 0         ? (uint64_t)hold_ms * 1000000ull
+                             : arena_mid_prefill_ ? 2000000000ull
+                             : arena_floor_prefill_ && arena_last_decode_ ? 0ull
+                                                                          : 50000000ull;
+    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > hold_ns) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
+        arena_floor_prefill_ = !arena_last_decode_;
     }
     const int level = arena_level(arena_floor_);
     for (auto& r : ranks_) {
@@ -4816,7 +4861,8 @@ std::string Engine::engine_info() const {
     }
     e["speculation"] = std::move(sp);
     /* --expert-stats: where the counts are, for a client that reads them. */
-    if (xstats_) e["expert_stats"] = { { "file", xstats_->path() }, { "interval_s", 30 } };
+    if (xstats_ && !xstats_->path().empty())
+        e["expert_stats"] = { { "file", xstats_->path() }, { "interval_s", 30 } };
     return e.dump();
 }
 

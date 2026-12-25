@@ -2,7 +2,9 @@
 // targeted probes; do not "fix" it from a vendor doc.
 #pragma once
 #include <hip/hip_runtime.h>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 // The W4A8 scale group lives here, not in either GEMM, because both read the same packed weight and
 // a disagreement would be silently wrong, not a link error. r4d_gemm_args.h restates it and checks
@@ -324,6 +326,96 @@ __device__ __forceinline__ uint2 swap16_u2p(uint2 v) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The card a launch is sized for (host side)
+//
+// The launch constants of this library were measured on the R9700 (gfx1201, 32 WGPs, 64 MB of last
+// level cache). A card of 16 WGPs or fewer (the RX 9060 XT: gfx1200, 16 WGPs, 32 MB) fills at half
+// the waves and holds half the bytes, so the launchers halve the ones that count either. Every
+// larger card keeps the measured values.
+//
+//   RADIANCE_GFX1200_TUNE=0   the R9700's constants on every card, for an A/B run
+//   RADIANCE_CLIFF_WAVES, RADIANCE_GROUP_M, RADIANCE_IQR_SPLIT_WAVES
+//                             one constant's value, on any card and whatever the switch says
+//
+// All are read once. Some of these constants choose the order a sum is taken in (a K split, a
+// tile's waves), so a small card's output differs from the R9700's in its last bits. Where ranks of
+// one model run on unlike cards and must agree to the bit, set RADIANCE_GFX1200_TUNE=0. The
+// all-reduce launchers never ask: their ranks have to pick one form.
+constexpr int kR4dRefWgps   = 32;   // the R9700
+constexpr int kR4dSmallWgps = 16;   // a card of this many or fewer takes the halved constants
+
+// An environment variable's integer in [lo, hi]; `dflt` where it is unset or anything else.
+inline long r4d_env_int(const char* name, long dflt, long lo, long hi) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return dflt;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    return (*end == '\0' && v >= lo && v <= hi) ? v : dflt;
+}
+
+// The WGPs of HIP device `dev` (-1: the calling thread's), asked once a device: HIP's
+// multiprocessor count is WGPs, not CUs, on RDNA. kR4dRefWgps where there is no device to ask.
+inline int r4d_device_wgps(int dev = -1) {
+    static std::atomic<int> cached[64]{};
+    if (dev < 0 && hipGetDevice(&dev) != hipSuccess) return kR4dRefWgps;
+    if (dev < 0 || dev >= 64) return kR4dRefWgps;
+    int n = cached[dev].load(std::memory_order_relaxed);
+    if (n > 0) return n;
+    if (hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || n <= 0)
+        return kR4dRefWgps;
+    cached[dev].store(n, std::memory_order_relaxed);
+    return n;
+}
+
+// The WGPs launches are tuned for: the card's, or the R9700's under RADIANCE_GFX1200_TUNE=0.
+inline int r4d_tune_wgps(int dev = -1) {
+    static const bool on = r4d_env_int("RADIANCE_GFX1200_TUNE", 1, 0, 1) != 0;
+    return on ? r4d_device_wgps(dev) : kR4dRefWgps;
+}
+inline bool r4d_small_card(int dev = -1) { return r4d_tune_wgps(dev) <= kR4dSmallWgps; }
+
+// A constant that counts waves, workgroups, rows or cached bytes: halved on a small card.
+template <typename T>
+inline T r4d_card_scaled(T ref, int dev = -1) { return r4d_small_card(dev) ? (T)(ref / 2) : ref; }
+
+// Activation bands per raster group of the 8-bit prefill tiles: the bands that sweep the weight
+// together, and so stay in the last level cache while they do. It moves no output bit.
+inline uint32_t r4d_group_m(int dev = -1) {
+    static const long env = r4d_env_int("RADIANCE_GROUP_M", 0, 1, 1024);
+    return env ? (uint32_t)env : r4d_card_scaled(8u, dev);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host-pool ranges (RADIANCE_COLD_NT)
+//
+// The device-visible [lo, hi) of the engine's pinned expert pools, by value in a kernel's
+// arguments. An unused entry is lo = hi = 0, which holds no pointer, so the test reads no count.
+// `pad_` leaves no padding for a recorded launch's arguments to differ in.
+constexpr int kR4dPoolRanges = 8;
+struct R4dPoolRanges {
+    uint64_t lo[kR4dPoolRanges], hi[kR4dPoolRanges];
+    int n, pad_;
+};
+static_assert(sizeof(R4dPoolRanges) == 136, "no padding");
+
+// r4d_rows.cpp, the library's one copy: the ranges r4d_set_host_pool_ranges last took, zero past
+// their count, which it returns. 0 unless RADIANCE_COLD_NT=1.
+extern "C" int r4d_cold_pool_ranges_get(uint64_t* lo, uint64_t* hi, int cap);
+
+inline bool r4d_cold_pool_ranges(R4dPoolRanges* r) {
+    *r = {};
+    r->n = r4d_cold_pool_ranges_get(r->lo, r->hi, kR4dPoolRanges);
+    return r->n > 0;
+}
+
+__device__ __forceinline__ bool r4d_in_host_pool(const R4dPoolRanges& r, uint64_t p) {
+    bool in = false;
+#pragma unroll
+    for (int i = 0; i < kR4dPoolRanges; ++i) in |= p - r.lo[i] < r.hi[i] - r.lo[i];
+    return in;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Workgroup width for the activation-path kernels
 //
 // had_quant_act_i8, rmsnorm_had_quant_i8, gated_had_quant_i8 and gdn_gated_norm_had_quant_i8 launch
@@ -339,8 +431,13 @@ __device__ __forceinline__ uint2 swap16_u2p(uint2 v) {
 // workgroups a CU holds. At K=8704 only one fits at either width, so wider wins out to large M; at
 // K=3072 five fit, the grid fills the part, and past M~72 the narrow width is even. The thresholds
 // below are those crossovers.
-__host__ __device__ __forceinline__ int r4d_act_threads(int M, int K) {
-    if (M <= 32) return 1024;
+//
+// The 1024-thread cliff is one such workgroup a WGP, so a caller that passes its card's WGPs
+// (r4d_tune_wgps) moves it to 16 rows on a 16-WGP card. The K crossovers are the R9700's
+// everywhere: no smaller card has been measured. An all-reduce passes nothing, because its
+// ranks' cards may differ and the width picks its form and whether it has a chained one.
+__host__ __device__ __forceinline__ int r4d_act_threads(int M, int K, int wgp = 32) {
+    if (M <= (wgp <= 16 ? 16 : 32)) return 1024;
     const int lim = K >= 8192 ? (1 << 24) : (K >= 4096 ? 120 : 72);
     return M <= lim ? 512 : 256;
 }
@@ -379,26 +476,30 @@ __device__ __forceinline__ float r4d_lanes_sumsq(const T* row, uint32_t n, F f) 
 // workgroup wider, whatever the kernel does: 256-thread workgroups take 27.6 us at 253 to 256 of
 // them and 5.2 us at 252 or 257, for a norm, an LDS-only kernel and a copy alike.
 //
-// 2048 is every wave slot of the R9700 (64 CUs x 2 SIMDs x 16). Both numbers are that card's and
-// apply on every target libr4d builds for. They are not derived from the device: no other card has
-// been measured, and HIP's multiProcessorCount counts WGPs, not CUs, on RDNA. On an RDNA4 part with
-// fewer CUs a launch padded here costs one idle row and gives the same bytes; a cliff at that
-// part's own full-card size, if it has one, is not stepped past.
+// 2048 is every wave slot of the R9700 (64 CUs x 2 SIMDs x 16). A card of 16 WGPs or fewer steps
+// past multiples of 1024, a 16-WGP card's slots (r4d_cliff_waves); that is by analogy, the cliff
+// has been measured on the R9700 only. Multiples of 1024 include those of 2048, a launch padded
+// for nothing costs one idle row, and the bytes are the same.
 //
 // r4d_cliff_rows() is the row count to launch for a grid of `rows` x `per_row` workgroups of
 // `waves` wavefronts each: `rows` where that is clear of the window, else the first count past it.
 // A row of `per_row * waves` wavefronts that is a multiple of 2048 lands every count on the cliff,
 // so it is launched as it is. The kernel returns at once in a row at or past `rows`, so the result
-// is unchanged.
+// is unchanged. `cliff` is the calling thread's card's; ranks that must derive one count from one
+// shape pass kR4dCliffWaves.
 constexpr uint32_t kR4dCliffWaves  = 2048;   // the R9700's wave slots: 64 CUs x 2 SIMDs x 16
 constexpr uint32_t kR4dCliffWindow = 32;     // the slow window, below each multiple of it
-__host__ __device__ __forceinline__ uint32_t r4d_cliff_rows(uint32_t rows, uint32_t per_row,
-                                                            uint32_t waves) {
-    if ((uint64_t)per_row * waves % kR4dCliffWaves == 0) return rows;
+inline uint32_t r4d_cliff_waves(int dev = -1) {
+    static const long env = r4d_env_int("RADIANCE_CLIFF_WAVES", 0, 2 * kR4dCliffWindow, 1 << 20);
+    return env ? (uint32_t)env : r4d_card_scaled(kR4dCliffWaves, dev);
+}
+inline uint32_t r4d_cliff_rows(uint32_t rows, uint32_t per_row, uint32_t waves,
+                               uint32_t cliff = r4d_cliff_waves()) {
+    if ((uint64_t)per_row * waves % cliff == 0) return rows;
     uint32_t r = rows;
     for (int i = 0; i < 64; ++i, ++r) {
-        const uint64_t w = (uint64_t)r * per_row * waves % kR4dCliffWaves;
-        if (w != 0 && w <= kR4dCliffWaves - kR4dCliffWindow) return r;
+        const uint64_t w = (uint64_t)r * per_row * waves % cliff;
+        if (w != 0 && w <= cliff - kR4dCliffWindow) return r;
     }
     return rows;
 }

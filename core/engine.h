@@ -491,7 +491,7 @@ private:
      * place) or checkpoint tensors. */
     WeightSourceFn sources() const;
 
-    /* --expert-stats FILE (place/xstats.h); null without the flag. */
+    /* --expert-stats FILE or RADIANCE_EXPERT_PROFILE_SAVE (place/xstats.h); null without either. */
     std::unique_ptr<ExpertStats> xstats_;
 
     RadModelMeta   meta_{};
@@ -1326,6 +1326,13 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    /* What arena_tick's hold follows, noted by arena_step while the step's plan is readable:
+     * whether the last step with prefill rows left its prompt unfinished (kept through the decode
+     * steps interleaved with it), whether the floor was set by such a step, and whether the latest
+     * step is decode only. */
+    bool     arena_mid_prefill_ = false;
+    bool     arena_floor_prefill_ = false;
+    bool     arena_last_decode_ = false;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is
@@ -1473,8 +1480,9 @@ private:
      * for --expert-stats where the heat engine is off. */
     void find_histograms(Rank& r, int before_step);
     void xstats_drain(Rank& r, XsTally* xs, int before_step);
-    /* --expert-stats: the map and the file, opened before the rank threads start; closed after they
-     * stop, crediting what the ring still holds once the streams are drained. */
+    /* --expert-stats and RADIANCE_EXPERT_PROFILE_SAVE: the map and the file, opened before the rank
+     * threads start; closed after they stop, crediting what the ring still holds once the streams
+     * are drained. */
     int  xstats_open();
     void xstats_close();
     void rank_loop(int rank);

@@ -239,7 +239,8 @@ constexpr int kMxWaves = 4;     // waves a workgroup, each on its own block rang
 constexpr int kMxQ     = 16;    // query rows a wave: the WMMA tile's N
 constexpr int kMxKS    = 8;     // 16-wide K steps: n = 128, the only width this form is built for
 /* Target grid size in waves for sizing a wave's block range: a couple of rounds of resident
- * capacity (64 CUs x 4 SIMDs x ~6 waves at this form's register count) ... */
+ * capacity (64 CUs x 4 SIMDs x ~6 waves at this form's register count),
+ * halved on a 16-WGP card ... */
 constexpr long long kMxWavesTarget = 4096;
 /* ... and at least this many tiles per wave, since loading the 16 query rows (16 KiB at four
  * heads) would otherwise dominate. */
@@ -411,7 +412,8 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
     if (mx) {
         /* Tiles per wave: about kMxWavesTarget waves in the grid, at least kMxMinTiles each. */
         const long long qt = (M + kMxQ - 1) / kMxQ, tiles = (nb + 15) / 16;
-        long long tpw = (tiles * qt + kMxWavesTarget - 1) / kMxWavesTarget;
+        const long long want = r4d_card_scaled(kMxWavesTarget);
+        long long tpw = (tiles * qt + want - 1) / want;
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);

@@ -1,0 +1,22 @@
+# Qwen4-35B-A3B IQ4R on one RX 9060 XT 16 GB over PCIe 3.0 x16, 32 GB of host RAM.
+# Paths are placeholders. See README.md, "Run", for the environment variables that go with this file.
+server:
+  host: 127.0.0.1
+  port: 8000
+cards: all
+memory:
+  gpu-headroom-mib: 3200          # the measured setting; it leaves about 3.1 GiB of VRAM free
+models:
+  qwen4-35b-iq4r:
+    model: /models/qwen4-35b-a3b-iq4r.rad
+    max-model-len: 204800         # room for a 197k prompt and its reply
+    max-num-seqs: 1
+    kv-cache-dtype: i4r
+    max-num-batched-tokens: 8192
+    prefill-span: 4
+    prefill-span-min: 0
+    copyless-residents: true
+    num-speculative-tokens: 3     # 7 is faster up to 32k; 3 is the setting for 197k
+    # Pre-places the decode-hot experts at load. Record the file first with
+    # RADIANCE_EXPERT_PROFILE_SAVE (README.md, "Expert profile"), then uncomment:
+    # expert-profile: /var/lib/radiance/profiles/iq4r.profile.json

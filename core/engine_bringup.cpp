@@ -2412,7 +2412,9 @@ int Engine::plan() {
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
              * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
              * reading below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
+            const char* const xp_off_env = std::getenv("RADIANCE_XP_DISABLE");
+            const bool xp_disabled = xp_off_env && std::atoi(xp_off_env) > 0;
+            if (!xp_disabled && wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
@@ -2755,8 +2757,33 @@ int Engine::plan() {
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
-        xflex_claimed_ = vb.experts;
         if (!vb.report.empty()) RAD_INFO("%s", vb.report.c_str());
+        /* RADIANCE_STAGE_RING_MB: another size for the prefill staging ring, out of the split just
+         * made, so the headroom stays whole. */
+        if (const int64_t want = stage_ring_override(); want > 0) {
+            int64_t kv_one = 0;
+            for (const VramFacts& f : facts) kv_one = std::max(kv_one, f.kv_one);
+            const StageRingSplit rs = stage_ring_split(want, vb.stage, vb.experts, vb.expert_floor,
+                                                       cfg_.vram_weights_mib, cfg_.vram_kv_mib, kv_one);
+            if (rs.ok) {
+                RAD_INFO("prefill ring: RADIANCE_STAGE_RING_MB makes it %s instead of %s; weights "
+                         "pool %lld -> %lld MiB, KV cache %lld -> %lld MiB", humanb(want).c_str(),
+                         humanb(vb.stage).c_str(), (long long)cfg_.vram_weights_mib,
+                         (long long)rs.weights_mib, (long long)cfg_.vram_kv_mib, (long long)rs.kv_mib);
+                const int64_t dw = (rs.weights_mib - cfg_.vram_weights_mib) * kMiB;
+                vb.stage = rs.stage;
+                vb.experts += dw;
+                vb.weights += dw;
+                vb.kv += (rs.kv_mib - cfg_.vram_kv_mib) * kMiB;
+                cfg_.vram_weights_mib = rs.weights_mib;
+                cfg_.vram_kv_mib      = rs.kv_mib;
+            } else {
+                RAD_WARN("prefill ring: RADIANCE_STAGE_RING_MB is ignored: %s",
+                         vb.stage > 0 ? "neither the experts nor the KV cache can spare the room"
+                                      : "this split has no common ring to resize");
+            }
+        }
+        xflex_claimed_ = vb.experts;
         decide("vram split",
                fmt("weights %s (experts %s of it), KV cache %s, a card", humanb(vb.weights).c_str(),
                    humanb(vb.experts).c_str(), humanb(vb.kv).c_str()),

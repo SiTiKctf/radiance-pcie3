@@ -25,6 +25,7 @@
 // into an ABI status code. Nothing throws across the .so boundary.
 #pragma once
 #include <hip/hip_runtime.h>
+#include <cstdint>
 
 struct R4DArgs {
     const void*  q;             // (num_seqs*q_len, q_heads, head_dim)  bf16
@@ -675,12 +676,20 @@ int  r4d_gemm_mxfp4a8_decode_max_m(void);
 // Split-K is not bit-comparable across settings: ksplit repartitions K, so the accumulation order
 // differs. Two runs of the same binary still agree.
 int  r4d_gemm_i8a8_nt_m16_max_m(void);
-// Test hook: pins the waves the narrow tiles' K split aims for (i8a8 128, the IQR narrow tile 512)
+// Test hook: pins the waves the narrow tiles' K split aims for (i8a8 128, the IQR narrow tile
+// 512, half of each on a 16-WGP card)
 // for every subsequent call on every thread; 0 restores each caller's own. Not for serving;
 // r4d_selftest holds it at the IQR tile's target around the i8a8 reference, so the two split K
 // alike and their bytes compare. While it is set an int8 GEMM takes the narrow tile at every M,
 // not the K-parallel tile, whose sums run in another order.
 void r4d_gemm_i8a8_pin_split_waves(int waves);
+// The waves the IQR narrow tile's K split aims for on the calling thread's card.
+int  r4d_gemm_iqr_split_waves(void);
+// The device-visible [lo, hi) of the caller's pinned host pools, up to 8 (empty ones are skipped),
+// replacing the last call's; n 0 clears them. Under RADIANCE_COLD_NT=1 the routed IQR GEMM reads
+// an expert inside one by non-temporal loads; otherwise they are kept and nothing reads them. One
+// set a process. A launch copies them, so a range set later reaches later launches only.
+void r4d_set_host_pool_ranges(const uint64_t* lo, const uint64_t* hi, int n);
 // Test hook: pins the QSA score's form. 0 is the launcher's rule, 1 the scalar decode form, 2 the
 // matrix form (which refuses a shape it is not built for). The two sum in different orders, so
 // r4d_selftest --perfqsa compares them to a tolerance.

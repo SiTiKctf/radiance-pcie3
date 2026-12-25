@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <queue>
@@ -102,6 +103,9 @@ namespace {
  * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
  * list the ring has no room for. */
 constexpr int64_t kDmaBehindMax = 512;
+/* How much of that a fast refill leaves for the next step's swaps (two copies each) and for the
+ * batch the limit is asked with, so a refill never sends either to the compute stream. */
+constexpr int64_t kDmaRefillSpare = 2 * RAD_PLACE_MOVES_PER_STEP + kWtabPatch;
 
 }  /* namespace */
 
@@ -173,6 +177,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     copying_.assign(plan.units.size(), 0);
     pool_layer_.assign(plan.classes.size(), {});
     donors_.assign(plan.classes.size(), DonorRank{});
+    copies_.assign(plan.classes.size(), CopyRank{});
     n_layers_ = 0;
     for (const MoveUnit& mu : plan.units) n_layers_ = std::max(n_layers_, mu.layer + 1);
     pools_.clear();
@@ -687,6 +692,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
      * record per slot the demotion could never be in flight beside its promotion, so the resident
      * set would only grow. The floor lets a one-shadow plan still hold a swap. */
     const int64_t n_records = std::max<int64_t>(2 * (total_shadow + total_turn), 4);
+    refill_moves_ = plan.dynamic && place_env("RADIANCE_FAST_REFILL", 1) != 0
+                        ? std::clamp<int64_t>(place_env("RADIANCE_REFILL_MOVES", 256), 64, 1024)
+                        : 0;
     moves_.assign((size_t)n_records, Move{});
     for (Move& m : moves_)
         RAD_TRY(rad_event_create_as(&m.ev, RAD_EVENT_LOCAL | RAD_EVENT_ACQUIRE_SYSTEM));
@@ -705,6 +713,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
              (long long)total_turn, cfg.turnover_adaptive ? " as swaps ask for them" : "",
              (long long)total_pool,
              humanb(static_bytes_).c_str(), file_.ok() ? ", file tier open" : "");
+    if (refill_moves_ > 0)
+        RAD_INFO("mover: empty lent slots fill at up to %lld experts a step, hottest first",
+                 (long long)refill_moves_);
     /* The pageable region is charged to no budget, so this is the only place it is reported. */
     if (pageable_bytes_ > 0)
         RAD_INFO("mover: %s of pageable host memory for the units no tier could hold",
@@ -2277,6 +2288,52 @@ int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
     }
 }
 
+/* Under a partial copyless pool the units off the card keep their slots for life when promoted, so
+ * swaps free no pool slot and a resident planned without a copy would find none to demote into:
+ * the promotion half of each swap would go out alone until the working slots ran dry. Copies of
+ * budgeted residents are spare, though, and weights never change, so one is handed over: the pool
+ * holds as many copies as before, and the resident that gave its own demotes by a copy later. The
+ * hottest gives, being the least likely to leave (a pinned one never does). Lent residents are
+ * donor_slot's, since a recall drops them to their copies.
+ *
+ * The slot has no reader: a unit not busy and named by no record left quarantine after its last
+ * promotion, and the copy into the slot waits on the gate. */
+int64_t Mover::spare_copy(size_t klass, HeatEngine* heat) {
+    if (!plan_->partial_copyless || !cfg_.copyless_residents) return -1;
+    const ClassPools& cp = pools_[klass];
+    CopyRank& r = copies_[klass];
+    if (!r.ok) {
+        r.ok = true;
+        r.by_heat.clear();
+        std::vector<uint8_t> named(unit_.size(), 0);
+        for (const Move& m : moves_)
+            if (m.state != Move::State::Free && m.unit >= 0) named[(size_t)m.unit] = 1;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass != (int32_t)klass || us.pool_slot < 0 || us.slab_slot < 0) continue;
+            if (named[(size_t)u] || cp.is_flex(us.slab_slot)) continue;
+            const float h = plan_->units[(size_t)u].pinned ? INFINITY : heat ? heat->heat(u) : 0.0f;
+            r.by_heat.push_back({ h, u });
+        }
+        std::make_heap(r.by_heat.begin(), r.by_heat.end());
+    }
+    while (!r.by_heat.empty()) {
+        std::pop_heap(r.by_heat.begin(), r.by_heat.end());
+        const int32_t u = r.by_heat.back().second;
+        r.by_heat.pop_back();
+        UnitState& us = unit_[(size_t)u];
+        /* Asked again: it may have been dropped or picked for a swap since the ranking. */
+        if (us.pool_slot < 0 || us.slab_slot < 0 || cp.is_flex(us.slab_slot)) continue;
+        if (us.tier != Tier::VRAM || us.site != Site::Device) continue;
+        if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
+        const int64_t g = us.pool_slot;
+        us.pool_slot = -1;
+        ++stats_.copies_ceded;
+        return g;
+    }
+    return -1;
+}
+
 /* The prefill stager copies runs of neighbouring pool slots, and the pool starts in unit order,
  * so a demotion into another layer's slot costs an extra copy in both layers on every later
  * prompt. Prefer a slot the unit's own layer started in, then a same-layer donor, then any free
@@ -2290,9 +2347,12 @@ int64_t Mover::pool_slot_for(int32_t unit, HeatEngine* heat) {
     int64_t g = -1;
     if (layer >= 0) {
         g = pool_take(cp, [&](int64_t p) { return (size_t)p < home.size() && home[(size_t)p] == layer; });
-        if (g < 0) g = donor_slot((size_t)us.klass, layer, heat);
+        /* With spare copies to hand over (spare_copy), a lent unit's comes last: it would cost the
+         * next recall a copy. */
+        if (g < 0 && !plan_->partial_copyless) g = donor_slot((size_t)us.klass, layer, heat);
     }
     if (g < 0) g = pool_take(cp);
+    if (g < 0) g = spare_copy((size_t)us.klass, heat);
     if (g < 0) g = donor_slot((size_t)us.klass, -1, heat);
     return g;
 }
@@ -2355,8 +2415,22 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     return RAD_OK;
 }
 
+/* An empty lent slot needs no victim, and there is a move record for every one, so the stock fill
+ * issues all of them in the step the loan returns. After a long prompt that is over a gigabyte at
+ * once: the DMA queue takes kDmaBehindMax lists, the rest are copied on the compute stream in front
+ * of the step's kernels, and the next steps' swaps queue behind them all. Paced, each step sends
+ * the hottest units the DMA queue has room for, with room kept for the next swaps; the link is as
+ * busy, and nothing goes to the compute stream. */
+int64_t Mover::fill_cap() const {
+    if (refill_moves_ <= 0) return INT64_MAX;
+    if (!mover_dma_) return refill_moves_;
+    return std::clamp<int64_t>(kDmaBehindMax - kDmaRefillSpare - rad_xp_behind(device_) -
+                                   (int64_t)move_segs_.size(), 0, refill_moves_);
+}
+
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     if (room <= 0) return RAD_OK;
+    const int64_t cap = fill_cap();
     struct Cand { float h; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
@@ -2391,6 +2465,7 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
             std::vector<int32_t>& us = by_layer[k.second];
             const int32_t u = us.back();
             us.pop_back();
+            if (issued >= cap) { ++stats_.refills_paced; return RAD_OK; }   /* the rest next step */
             /* A lent slot, never a working one. Shadow and staging slots are what let a swap
              * happen, and a unit filled into one sits in the budgeted range where no loan shrink
              * returns it, so the reserve would be lost. */
@@ -2925,6 +3000,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
                      [](const Cand& a, const Cand& b) { return a.h > b.h; });
 
     std::unordered_map<int32_t, int32_t> added;
+    int64_t fills_left = fill_cap();
     int64_t bytes_left = fill_budget;
     int64_t flex_left = total_fill;
     for (size_t i = 0; i < cand.size() && bytes_left >= cp0.stride;) {
@@ -2949,6 +3025,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
                 if (!us_list.empty()) q.push({ k.first, k.second });
                 continue;
             }
+            if (fills_left <= 0) { ++stats_.refills_paced; return RAD_OK; }
             const bool own_ok = has_loans && file_.ok() && (ar.gap() - cp.stride >= 4 * ar.widest);
             const bool flex_ok = (flex_left >= cp.stride);
             const int64_t slot = slab_take(cp, /*allow_shadow=*/own_ok, /*allow_flex=*/flex_ok);
@@ -2963,6 +3040,7 @@ int Mover::balance_arena(ByteArena& ar, HeatEngine* heat, bool* touched) {
                 if (heat) heat->set_busy(u, false);
                 return RAD_OK;
             }
+            --fills_left;
             bytes_left -= cp.stride;
             if (cp.is_flex(slot)) flex_left = std::max<int64_t>(0, flex_left - cp.stride);
             ++added[k.second];
@@ -3164,6 +3242,97 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     std::vector<int32_t> moved;
     int stuck = 0;
     int copy_rc = RAD_OK;
+
+    /* The loan's units are often the hottest: they are the latest promoted. So before the recall
+     * drops them, the hotter ones trade places with the coldest budgeted units that kept a host
+     * copy: the cold unit is dropped to its copy and the hot one copied into its slot, on the card.
+     * Both keep their pool slots, so the pool's ledger is as before. Budgeted units hold a copy only
+     * under --copyless-residents; without it there is no such pair and the recall is as ever.
+     * RADIANCE_HEAT_RECLAIM=0 turns it off. */
+    static const bool heat_reclaim = [] {
+        const char* v = std::getenv("RADIANCE_HEAT_RECLAIM");
+        return !v || !*v || std::atoi(v) != 0;
+    }();
+    bool trade_failed = false;
+    if (heat_reclaim && cfg_.copyless_residents && heat && heat->enabled()) {
+        struct Pick { int32_t klass; int64_t bytes; float h; int32_t unit; };
+        std::vector<Pick> hot, cold;
+        /* A unit a record still names is left alone, whatever the record's state: every slot a
+         * record names is its unit's, or no unit's. */
+        std::vector<uint8_t> named(unit_.size(), 0);
+        for (const Move& m : moves_)
+            if (m.state != Move::State::Free && m.unit >= 0) named[(size_t)m.unit] = 1;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass < 0 || us.slab_slot < 0 || us.pool_slot < 0 || us.hot) continue;
+            if (us.tier != Tier::VRAM || us.site != Site::Device) continue;
+            if (named[(size_t)u] || unit_in_flight(u) || heat->busy(u)) continue;
+            const ClassPools& cp = pools_[(size_t)us.klass];
+            const Pick p{ us.klass, us.bytes, heat->heat(u), u };
+            if (recalled(cp, us.slab_slot)) {
+                /* In a budgeted slot only a copy kept for life stays (promote_to). */
+                const MoveUnit& mu = plan_->units[(size_t)u];
+                if (mu.copy || mu.tier != Tier::VRAM) hot.push_back(p);
+            } else if (!cp.is_flex(us.slab_slot) && heat->can_demote_unit(u)) {
+                cold.push_back(p);
+            }
+        }
+        /* By class and size, then the hottest first against the coldest first; ties by unit, so the
+         * choice is the same every run. */
+        const auto group = [](const Pick& a, const Pick& b) {
+            return a.klass != b.klass ? a.klass < b.klass : a.bytes < b.bytes;
+        };
+        std::sort(hot.begin(), hot.end(), [&](const Pick& a, const Pick& b) {
+            if (group(a, b) || group(b, a)) return group(a, b);
+            return a.h != b.h ? a.h > b.h : a.unit < b.unit;
+        });
+        std::sort(cold.begin(), cold.end(), [&](const Pick& a, const Pick& b) {
+            if (group(a, b) || group(b, a)) return group(a, b);
+            return a.h != b.h ? a.h < b.h : a.unit < b.unit;
+        });
+        for (size_t i = 0, j = 0; i < hot.size() && j < cold.size();) {
+            const Pick& hp = hot[i];
+            const Pick& cd = cold[j];
+            if (group(hp, cd)) { ++i; continue; }
+            if (group(cd, hp)) { ++j; continue; }
+            /* Asked again: each trade lowers the cold unit's layer toward its floor. */
+            if (!heat->can_demote_unit(cd.unit)) { ++j; continue; }
+            if (!(hp.h > cd.h * 1.25f + 0.5f)) { ++i; continue; }   /* nor any later one of the group */
+            UnitState& hs = unit_[(size_t)hp.unit];
+            UnitState& cs = unit_[(size_t)cd.unit];
+            ClassPools& cp = pools_[(size_t)hs.klass];
+            const int64_t hot_slot = hs.slab_slot, perm_slot = cs.slab_slot;
+            /* The cold unit stops naming its slot before anything writes there. No kernel reads it:
+             * the compute stream drained above. */
+            cs.slab_slot = -1;
+            cs.tier = Tier::HostPinned;
+            cs.site = Site::DeviceZeroCopy;
+            republish(cd.unit);
+            ++stats_.demotions;
+            ++stats_.dropped;
+            heat->set_tier(cd.unit, Tier::HostPinned);
+            heat->set_busy(cd.unit, false);
+            note_write(cp.slot_ptr(perm_slot), hs.bytes);
+            if (const int rc = rad_memcpy_async(cp.slot_ptr(perm_slot), cp.slot_ptr(hot_slot), hs.bytes,
+                                                mover_); rc < 0) {
+                /* The slot is nobody's now and goes back once the stream has drained; the hot unit
+                 * is still in its own, and the recall below drops it. */
+                RAD_WARN("mover: a recall could not keep a hot expert on the card (%s); it reads the "
+                         "rest from their host copies", rad_strerror(rc));
+                freed.push_back({ (size_t)hs.klass, perm_slot });
+                trade_failed = true;
+                break;
+            }
+            /* No longer in a recalled slot, so the recall below passes it by. */
+            hs.slab_slot = perm_slot;
+            freed.push_back({ (size_t)hs.klass, hot_slot });
+            moved.push_back(hp.unit);
+            ++stats_.relocated;
+            ++i;
+            ++j;
+        }
+    }
+
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         UnitState& us = unit_[(size_t)u];
         if (us.klass < 0 || us.slab_slot < 0) continue;
@@ -3172,7 +3341,8 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         if (us.pool_slot < 0) {
             const int64_t from = us.slab_slot;
             const int64_t to = slab_take(cp, /*allow_shadow=*/true, /*allow_flex=*/false);
-            const int64_t g = to < 0 ? pool_take(cp) : -1;
+            int64_t g = to < 0 ? pool_take(cp) : -1;
+            if (to < 0 && g < 0) g = spare_copy((size_t)us.klass, heat);
             if (to >= 0) {
                 note_write(cp.slot_ptr(to), us.bytes);
                 if (const int rc = rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_);
@@ -3222,7 +3392,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         }
     }
 
-    if (!moved.empty()) {
+    if (!moved.empty() || trade_failed) {
         if (const int rc = rad_stream_sync(mover_); rc < 0)
             fatal("mover: reclaim copies did not drain (%s); refusing to free source slots or "
                   "publish incomplete relocations", rad_strerror(rc));
@@ -3605,6 +3775,7 @@ int Mover::detach_compute() {
 
 int Mover::retire(HeatEngine* heat) {
     RAD_TRY(flush_moves());
+    for (CopyRank& r : copies_) r.ok = false;
     RadEvent landed = nullptr;   /* a copy that landed, for the acquire below */
     for (Move& m : moves_) {
         if (m.state != Move::State::Copying) continue;
@@ -3763,6 +3934,45 @@ int Mover::retire(HeatEngine* heat) {
     return RAD_OK;
 }
 
+bool Mover::slots_consistent(std::string* why) const {
+    const auto bad = [&](std::string s) { if (why) *why = std::move(s); return false; };
+    if (free_move_records() != move_records()) return bad("a move record is in use");
+    for (size_t c = 0; c < pools_.size(); ++c) {
+        const ClassPools& cp = pools_[c];
+        std::vector<int32_t> slab((size_t)cp.slab.capacity(), -1), pool((size_t)cp.pool.capacity(), -1);
+        int64_t n_slab = 0, n_pool = 0, n_lent_bare = 0;
+        for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
+            const UnitState& us = unit_[(size_t)u];
+            if (us.klass != (int32_t)c) continue;
+            if (us.slab_slot >= 0) {
+                if (slab[(size_t)us.slab_slot] >= 0)
+                    return bad(fmt("units %d and %d share a slab slot", slab[(size_t)us.slab_slot], u));
+                slab[(size_t)us.slab_slot] = u;
+                ++n_slab;
+                n_lent_bare += cp.is_flex(us.slab_slot) && us.pool_slot < 0;
+            }
+            if (us.pool_slot >= 0) {
+                if (pool[(size_t)us.pool_slot] >= 0)
+                    return bad(fmt("units %d and %d share a pool slot", pool[(size_t)us.pool_slot], u));
+                pool[(size_t)us.pool_slot] = u;
+                ++n_pool;
+            }
+            if (us.tier == Tier::HostPinned && us.pool_slot < 0)
+                return bad(fmt("unit %d is off the card with no host copy", u));
+        }
+        if (cp.slab.held() != n_slab + (int64_t)cp.layer_stage_slots.size())
+            return bad(fmt("class %zu holds %lld slab slots for %lld units", c,
+                           (long long)cp.slab.held(), (long long)n_slab));
+        if (cp.pool.held() != n_pool)
+            return bad(fmt("class %zu holds %lld pool slots for %lld copies", c,
+                           (long long)cp.pool.held(), (long long)n_pool));
+        if (cp.n_donated != n_lent_bare)
+            return bad(fmt("class %zu counts %lld donors and has %lld", c, (long long)cp.n_donated,
+                           (long long)n_lent_bare));
+    }
+    return true;
+}
+
 std::string Mover::report() const {
     const double gib = 1.0 / 1073741824.0;
     std::string s = fmt("mover: %llu dispatches, %llu promotions, %llu demotions, %llu staged "
@@ -3830,6 +4040,12 @@ std::string Mover::report() const {
         s += fmt("  file tier: %llu demand reads (%.2f GiB), each a blocking pread in the middle "
                  "of a dispatch. Raise --host-pool-mib.\n",
                  (unsigned long long)stats_.ssd_reads, (double)stats_.ssd_bytes * gib);
+    if (stats_.copies_ceded)
+        s += fmt("  %llu host copies handed by hot residents to demotions that found the pool full\n",
+                 (unsigned long long)stats_.copies_ceded);
+    if (stats_.refills_paced)
+        s += fmt("  %llu fills of empty lent slots went on at a later step (RADIANCE_REFILL_MOVES)\n",
+                 (unsigned long long)stats_.refills_paced);
     if (stats_.ssd_promotions)
         s += fmt("  hot cache: %llu expert units read into VRAM slots (%.2f GiB) and left there; "
                  "they stream no more\n",

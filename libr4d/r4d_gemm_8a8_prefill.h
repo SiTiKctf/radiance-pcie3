@@ -15,8 +15,6 @@ constexpr uint32_t kPBN = kPWW * kPTW * 16, kPBM = kPWA * kPTA * 16;   // weight
 constexpr uint32_t kPWaves = kPWW * kPWA;
 constexpr uint32_t kPFK = 64;
 static_assert(kPBN == kBlock, "a block's weight rows are one scale row");
-// Activation bands per raster group of the prefill tile; see the kernel's grouping.
-constexpr uint32_t kGroupM = 8;
 /* The LDS the body's activation staging holds, which a `begin` hook may borrow. */
 constexpr uint32_t kPrefillLds = 2u * kPBM * (kPFK + 8u);
 
@@ -50,7 +48,7 @@ constexpr uint32_t kPrefillLds = 2u * kPBM * (kPFK + 8u);
 //     A conditional load joins two paths with different counts and the compiler waits for zero;
 //   - the LDS-only barrier (lds_barrier) instead of __syncthreads: +1%; the latter's release waits
 //     for every outstanding load, the weight prefetch included;
-//   - kGroupM 8 instead of 16: +1-3%; 4 ties 8.
+//   - `group_m` 8 instead of 16: +1-3%; 4 ties 8 (and is a 16-WGP card's, see r4d_group_m).
 // Measured and rejected:
 //   - 2 x 4 waves of 4 weight x 2 activation tiles (half the LDS reads, twice the weight bytes
 //     through the vector cache): 3-5% slower;
@@ -100,6 +98,8 @@ struct PrefillHalf { static constexpr uint32_t value = V; };
  * columns is SB / kPFK staged tiles; the int32 sums run over all of them before the one fold
  * (|sum| <= 256 * 127 * 127 < 2^24, exact in the f32 conversion), so at 256 the tile folds half as
  * often. */
+/* `group_m`: the activation bands of a raster group (r4d_group_m), a launch argument. It only
+ * orders the blocks, so it changes no output bit. */
 /* ROWM: the weight and its per-row scales are the container's own bytes, not the fragment-order
  * plane. A lane's 32 fragment bytes are four 8-byte gathers from one row (r4d_fp8_frag.h), and its
  * eight scales are eight gathers a row apart. The MMA and the fold are the fragment tile's, so the
@@ -110,7 +110,7 @@ template <int RB, class Pre, bool ROWF = false, uint32_t SB = kBlock, bool ROWM 
 __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa, const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
+    uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, uint32_t group_m, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
     uint32_t w_ld = 0) {
     static_assert(!ROWM || (RB == 0 && !ROWF && SB == kBlock),
@@ -121,7 +121,6 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     static_assert(PWA == 1u || PWA == 2u, "prefill tile supports 1 or 2 activation wave rows");
     constexpr uint32_t kBM = PWA * kPTA * 16u;
     constexpr uint32_t kWaves = kPWW * PWA;
-    constexpr uint32_t kGrpM = (PWA == 1u) ? (kGroupM * 2u) : kGroupM;
     constexpr uint32_t kTPB = SB / kPFK;   // staged tiles a scale block
     constexpr uint32_t P = lds_pitch<kPFK>();
     static_assert(kBM * 2u == kWaves * kWave, "two threads stage an activation row");
@@ -132,7 +131,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     // The activation scales of the current and the next 128-column block, one per block row.
     __shared__ float s_as[2][kBM];
 
-    // The grid runs in groups of kGrpM activation bands. Blocks dispatch in flattened-id order;
+    // The grid runs in groups of grp_m activation bands. Blocks dispatch in flattened-id order;
     // with the plain x-fastest grid the activation is read once per 128 weight rows, which halves
     // the rate once it exceeds the 64 MB MALL. Within a group the bands stay cached across the N
     // sweep and the weight is read once per group. Callers may launch a 1D cliff-padded grid
@@ -150,10 +149,11 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint32_t ww = wave % kPWW, wa = wave / kPWW;
 
     uint32_t bm, bn;
-    if (m_blks > kGrpM) {
-        const uint32_t per = kGrpM * n_blks;
-        const uint32_t first = (lin / per) * kGrpM, r = lin % per;
-        const uint32_t gm = min(m_blks - first, kGrpM);
+    const uint32_t grp_m = (PWA == 1u) ? (group_m * 2u) : group_m;   // half-height bands: twice them
+    if (m_blks > grp_m) {
+        const uint32_t per = grp_m * n_blks;
+        const uint32_t first = (lin / per) * grp_m, r = lin % per;
+        const uint32_t gm = min(m_blks - first, grp_m);
         bm = first + r % gm;
         bn = r / gm;
     } else if (gridDim.y == 1u && n_blks > 1u) {

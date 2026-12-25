@@ -2281,7 +2281,7 @@ int norm_rope_rt_body(const RadArgs* a, RadStream stream) {
     if (block < 1 || n % block) return R4D_NO(RAD_E_SHAPE);
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    const int thr = r4d_act_threads((int)M, (int)n);
+    const int thr = r4d_act_threads((int)M, (int)n, r4d_tune_wgps());
     const uint32_t lds = (uint32_t)(n * sizeof(uint16_t));
     const bool chain = ds_chain(a, (long)M);
 #define FZ_NRQ(WF, T)                                                                              \
@@ -2384,7 +2384,7 @@ int collapse_norm_body(const RadArgs* a, RadStream stream) {
     if (My < rows || rows > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    const int thr = r4d_act_threads((int)rows, (int)n);
+    const int thr = r4d_act_threads((int)rows, (int)n, r4d_tune_wgps());
     const bool chain = ds_chain(a, rows);
 #define FZ_CN(WF, T, HM)                                                                           \
     R4D_CH_EMIT(chain, stream, (collapse_norm_kernel<WF, T, HM, CH>),                              \
@@ -2432,7 +2432,7 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
     if (My < rows) return R4D_NO(RAD_E_SHAPE);
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    const int thr = r4d_act_threads((int)rows, (int)n);
+    const int thr = r4d_act_threads((int)rows, (int)n, r4d_tune_wgps());
     const bool chain = ds_chain(a, rows);
 #define FZ_PCN(WF, T, HM)                                                                          \
     R4D_CH_EMIT(chain, stream, (post_collapse_norm_kernel<WF, T, HM, CH>),                         \

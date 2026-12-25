@@ -174,8 +174,11 @@ int xs_write_atomic(const std::string& path, const std::string& text);
 class ExpertStats {
 public:
     ~ExpertStats();
-    /* Writes the file once, empty, so a path that cannot be written fails at boot. */
-    int  init(const std::string& path, const XsMap& map, XsSnapshot info, double interval_s = 30.0);
+    /* Writes the file once, empty, so a path that cannot be written fails at boot. `profile_path`
+     * is save_profile's file, which nothing but save_profile touches: it may be the profile this run
+     * was planned from. Either path may be empty, not both. */
+    int  init(const std::string& path, const XsMap& map, XsSnapshot info, double interval_s = 30.0,
+              const std::string& profile_path = {});
     /* Null for a rank that counts nothing (every expert it holds a lower rank counts): its rank
      * thread then neither files steps nor drains for the tally. */
     XsTally* tally(int rank) {
@@ -189,10 +192,13 @@ public:
     void stop();
     /* Merges every rank's tally and writes the file. */
     int        write(bool final_);
+    /* Writes the merged tally to the profile path, in the format --expert-profile reads. A run with
+     * no decode selection keeps the file as it is: the counts would rank nothing. */
+    int        save_profile();
     XsSnapshot snapshot();
 
 private:
-    std::string path_;
+    std::string path_, profile_path_;
     XsMap       map_;
     XsSnapshot  info_;
     double      interval_s_ = 30.0;

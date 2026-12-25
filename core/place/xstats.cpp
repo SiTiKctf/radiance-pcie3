@@ -357,9 +357,10 @@ int xs_write_atomic(const std::string& path, const std::string& text) {
 /* ------------------------------------------------------------------ the engine's side */
 
 int ExpertStats::init(const std::string& path, const XsMap& map, XsSnapshot info,
-                      double interval_s) {
-    if (path.empty() || map.n_rank <= 0) return RAD_E_INVAL;
+                      double interval_s, const std::string& profile_path) {
+    if ((path.empty() && profile_path.empty()) || map.n_rank <= 0) return RAD_E_INVAL;
     path_ = path;
+    profile_path_ = profile_path;
     map_ = map;
     info_ = std::move(info);
     interval_s_ = interval_s > 0.0 ? interval_s : 30.0;
@@ -418,6 +419,7 @@ XsSnapshot ExpertStats::snapshot() {
 }
 
 int ExpertStats::write(bool final_) {
+    if (path_.empty()) return RAD_OK;
     std::lock_guard<std::mutex> lk(file_mu_);
     XsSnapshot s = snapshot();
     s.final_ = final_;
@@ -437,8 +439,27 @@ int ExpertStats::write(bool final_) {
     return st;
 }
 
+int ExpertStats::save_profile() {
+    if (profile_path_.empty()) return RAD_OK;
+    std::lock_guard<std::mutex> lk(file_mu_);
+    XsSnapshot s = snapshot();
+    s.final_ = true;
+    uint64_t sel = 0;
+    for (uint64_t v : s.selections[kXsDecode]) sel += v;
+    if (sel == 0) {
+        RAD_INFO("expert profile: no decode selections this run; %s is left as it was",
+                 profile_path_.c_str());
+        return RAD_OK;
+    }
+    const int st = xs_write_atomic(profile_path_, xs_json(s));
+    if (st >= 0)
+        RAD_INFO("expert profile: %llu decode selections saved to %s for --expert-profile",
+                 (unsigned long long)sel, profile_path_.c_str());
+    return st;
+}
+
 void ExpertStats::start() {
-    if (writer_.joinable()) return;
+    if (path_.empty() || writer_.joinable()) return;
     {
         std::lock_guard<std::mutex> lk(wmu_);
         wstop_ = false;

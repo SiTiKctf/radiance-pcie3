@@ -31,6 +31,9 @@
 #include <dirent.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 /* The four-rank mHC collectives' shared init / host_init (r4d_ar_entry.hip): ar_mhc_post_collapse_rmsnorm
  * and ar_mhc_post take one ArInst, so both rows use these; declared here, their only users. */
 extern "C" {
@@ -6514,14 +6517,20 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
 
 /* ================================================================================== the exports */
 
+/* The cards this build's code objects run on, spelled as RadDeviceProps::arch: the loader warns
+ * where the running card is not among them (target_covers). CMakeLists.txt defines it. */
+#ifndef R4D_BUILD_TARGET
+#define R4D_BUILD_TARGET "gfx1200 gfx1201"
+#endif
+
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d",
     "0.5.0",
-    "the RDNA4 (gfx1201) kernel library: paged and dense attention, gated delta net, "
+    "the RDNA4 (gfx12) kernel library: paged and dense attention, gated delta net, "
     "all-reduce over P2P or a host-memory mailbox, skinny and tiled quantised GEMM, and the "
     "rotate-and-quantise fusions",
-    "gfx1201",
+    R4D_BUILD_TARGET,
 };
 
 /* r4d_record_dispatches' log, read by r4d_emit (r4d_emit.h). */
@@ -6534,6 +6543,33 @@ extern "C" int r4d_record_dispatches(const void** fns, int cap) {
     r4d_dispatch_log = fns;
     r4d_dispatch_cap = fns ? cap : 0;
     r4d_dispatch_n   = 0;
+    return n;
+}
+
+/* The engine's pinned pools (r4d.h; declared there and in r4d_common.h, which this host unit cannot
+ * include). */
+static std::mutex g_pool_mu;
+static uint64_t   g_pool_lo[8], g_pool_hi[8];
+static int        g_pool_n = 0;
+
+extern "C" void r4d_set_host_pool_ranges(const uint64_t* lo, const uint64_t* hi, int n) {
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    g_pool_n = 0;
+    for (int i = 0; lo && hi && i < n && g_pool_n < 8; ++i) {
+        if (hi[i] <= lo[i]) continue;
+        g_pool_lo[g_pool_n] = lo[i];
+        g_pool_hi[g_pool_n++] = hi[i];
+    }
+}
+extern "C" int r4d_cold_pool_ranges_get(uint64_t* lo, uint64_t* hi, int cap) {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_COLD_NT");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (!on) return 0;
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    const int n = g_pool_n < cap ? g_pool_n : cap;
+    for (int i = 0; i < n; ++i) { lo[i] = g_pool_lo[i]; hi[i] = g_pool_hi[i]; }
     return n;
 }
 

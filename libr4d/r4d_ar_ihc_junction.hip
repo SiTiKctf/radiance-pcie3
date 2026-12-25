@@ -298,9 +298,9 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
 
 // A block count off the full-card cliff (r4d_cliff_rows): one block fewer where the grid's waves
 // would land on it. Blocks own whole rows by an even split, so the bytes do not depend on the count,
-// and every rank derives the same count from the same M.
+// and every rank derives the same count from the same M: the constant cliff, not the card's own.
 inline int arij_off_cliff(int nb) {
-    while (nb > 1 && r4d_cliff_rows((uint32_t)nb, 1, kWaves) != (uint32_t)nb) --nb;
+    while (nb > 1 && r4d_cliff_rows((uint32_t)nb, 1, kWaves, kR4dCliffWaves) != (uint32_t)nb) --nb;
     return nb;
 }
 

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 478" width="880" height="478" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Qwen4-35B-A3B IQ4R: decode throughput</title>
+<desc id="d">bench512 Base: 102.2; bench512 Stocklike: 121.9; bench512 Stage 3: 150.3; 32k Base: 83.9; 32k Stocklike: 91.4; 32k Stage 3: 109.9; 197k Base: 55.2; 197k Stocklike: 61.4; 197k Stage 3: 79.4</desc>
+<rect x="0.5" y="0.5" width="879" height="477" rx="8" fill="#ffffff" stroke="#c2c2c2"/>
+<text x="28.0" y="36.0" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Qwen4-35B-A3B IQ4R: decode throughput</text>
+<text x="28.0" y="58.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">RX 9060 XT 16 GB, PCIe 3.0 x16. Draft depth 3. Higher is better.</text>
+<rect x="28" y="76" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="46.0" y="86.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Base</text>
+<rect x="100.8" y="76" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="118.8" y="86.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Stocklike</text>
+<rect x="209.6" y="76" width="12" height="12" rx="3" fill="#00b894"/>
+<text x="227.6" y="86.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Stage 3</text>
+<line x1="64" x2="856" y1="400.0" y2="400.0" stroke="#c2c2c2"/>
+<text x="56.0" y="404.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">0</text>
+<line x1="64" x2="856" y1="329.5" y2="329.5" stroke="#e7e7e7"/>
+<text x="56.0" y="333.5" font-size="12" fill="#666666" text-anchor="end" font-weight="400">50</text>
+<line x1="64" x2="856" y1="259.0" y2="259.0" stroke="#e7e7e7"/>
+<text x="56.0" y="263.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">100</text>
+<line x1="64" x2="856" y1="188.5" y2="188.5" stroke="#e7e7e7"/>
+<text x="56.0" y="192.5" font-size="12" fill="#666666" text-anchor="end" font-weight="400">150</text>
+<line x1="64" x2="856" y1="118.0" y2="118.0" stroke="#e7e7e7"/>
+<text x="56.0" y="122.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400">200</text>
+<text x="28.0" y="110.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">tok/s</text>
+<path d="M138.0 400V259.9Q138.0 255.9 142.0 255.9H158.0Q162.0 255.9 162.0 259.9V400Z" fill="#257de0"><title>bench512, Base: 102.2 tok/s</title></path>
+<text x="150.0" y="249.9" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">102.2</text>
+<path d="M184.0 400V232.1Q184.0 228.1 188.0 228.1H204.0Q208.0 228.1 208.0 232.1V400Z" fill="#f47230"><title>bench512, Stocklike: 121.9 tok/s</title></path>
+<text x="196.0" y="222.1" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">121.9</text>
+<path d="M230.0 400V192.1Q230.0 188.1 234.0 188.1H250.0Q254.0 188.1 254.0 192.1V400Z" fill="#00b894"><title>bench512, Stage 3: 150.3 tok/s</title></path>
+<text x="242.0" y="182.1" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">150.3</text>
+<text x="196.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">bench512</text>
+<text x="196.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">warm run</text>
+<path d="M402.0 400V285.7Q402.0 281.7 406.0 281.7H422.0Q426.0 281.7 426.0 285.7V400Z" fill="#257de0"><title>32k, Base: 83.9 tok/s</title></path>
+<text x="414.0" y="275.7" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">83.9</text>
+<path d="M448.0 400V275.1Q448.0 271.1 452.0 271.1H468.0Q472.0 271.1 472.0 275.1V400Z" fill="#f47230"><title>32k, Stocklike: 91.4 tok/s</title></path>
+<text x="460.0" y="265.1" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">91.4</text>
+<path d="M494.0 400V249.0Q494.0 245.0 498.0 245.0H514.0Q518.0 245.0 518.0 249.0V400Z" fill="#00b894"><title>32k, Stage 3: 109.9 tok/s</title></path>
+<text x="506.0" y="239.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">109.9</text>
+<text x="460.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">32k</text>
+<text x="460.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">32k context</text>
+<path d="M666.0 400V326.2Q666.0 322.2 670.0 322.2H686.0Q690.0 322.2 690.0 326.2V400Z" fill="#257de0"><title>197k, Base: 55.2 tok/s</title></path>
+<text x="678.0" y="316.2" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">55.2</text>
+<path d="M712.0 400V317.4Q712.0 313.4 716.0 313.4H732.0Q736.0 313.4 736.0 317.4V400Z" fill="#f47230"><title>197k, Stocklike: 61.4 tok/s</title></path>
+<text x="724.0" y="307.4" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">61.4</text>
+<path d="M758.0 400V292.0Q758.0 288.0 762.0 288.0H778.0Q782.0 288.0 782.0 292.0V400Z" fill="#00b894"><title>197k, Stage 3: 79.4 tok/s</title></path>
+<text x="770.0" y="282.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">79.4</text>
+<text x="724.0" y="420.0" font-size="13" fill="#191919" text-anchor="middle" font-weight="600">197k</text>
+<text x="724.0" y="437.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">600-token decode</text>
+<text x="28.0" y="462.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">Stocklike: this fork's native gfx1200 build, configured like stock.</text>
+</svg>

@@ -291,6 +291,9 @@ rad_add_plugin(libr4d kernels
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+# rad_plugin_info's build_target is this build's own target list (see r4d_rows.cpp), as libr3d's.
+string(REPLACE ";" " " R4D_BUILD_TARGET "${R4D_GPU_TARGETS}")
+target_compile_definitions(libr4d PRIVATE R4D_BUILD_TARGET="${R4D_BUILD_TARGET}")
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})

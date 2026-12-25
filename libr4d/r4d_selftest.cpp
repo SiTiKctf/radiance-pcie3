@@ -151,6 +151,7 @@ struct Plugin {
     const RadKernelInfo* (*gen_kernel_at)(int) = nullptr;
     /* Test hooks, not part of the plugin ABI: libr4d's own, resolved from the same .so. */
     void (*pin_split_waves)(int) = nullptr;
+    int  (*iqr_split_waves)(void) = nullptr;
     void (*pin_qsa)(int) = nullptr;
     void (*pin_moe)(int) = nullptr;
     void (*pin_fk)(int) = nullptr;
@@ -271,6 +272,7 @@ static bool load(Plugin* pl, const char* path) {
         }
     }
     okall &= sym(pl->h, "r4d_gemm_i8a8_pin_split_waves", &pl->pin_split_waves);
+    okall &= sym(pl->h, "r4d_gemm_iqr_split_waves", &pl->iqr_split_waves);
     okall &= sym(pl->h, "r4d_qsa_score_pin_form", &pl->pin_qsa);
     okall &= sym(pl->h, "r4d_moe_gemm_pin_prefill", &pl->pin_moe);
     okall &= sym(pl->h, "r4d_moe_gemm_pin_fk", &pl->pin_fk);
@@ -8572,10 +8574,11 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     ti[2] = T(d_iw, RAD_I8, { N, K });
     ti[3] = T(d_is, RAD_BF16, { N, nkb });
     ti[4] = T(d_yr, RAD_BF16, { M, N });
-    /* The narrow IQR row splits K for 512 waves, the int8 tile for 128; the reference is pinned to
-     * the IQR row's target so the two sum their partials in one order. */
+    /* The narrow IQR row splits K for 512 waves, the int8 tile for 128 (half on a 16-WGP card);
+     * the reference is pinned to the IQR row's target so the two sum their partials in one order. */
     const int rq = launch(r, tq, gp);
-    if (M <= 64 && pl.pin_split_waves) pl.pin_split_waves(512);
+    if (M <= 64 && pl.pin_split_waves)
+        pl.pin_split_waves(pl.iqr_split_waves ? pl.iqr_split_waves() : 512);
     const int rr = launch(ri, ti, gp);
     if (M <= 64 && pl.pin_split_waves) pl.pin_split_waves(0);
     if (rq != RAD_OK || rr != RAD_OK) {
@@ -40078,7 +40081,7 @@ static void device_phase(const Plugin& pl) {
     for (int d = 0; d < n; ++d) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
-        if (!g_case) std::printf("  device %d: %s\n", d, p.gcnArchName);
+        if (!g_case) std::printf("  device %d: %s, %d WGPs\n", d, p.gcnArchName, p.multiProcessorCount);
         if (arch_matches_selftest(p.gcnArchName)) devs.push_back(d);
     }
     if (devs.empty()) { skip("device phase", "no matching target GPU device"); return; }
@@ -43467,7 +43470,7 @@ static std::vector<std::string> child_cards() {
     for (int d = 0; d < n; ++d) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
-        std::printf("  device %d: %s\n", d, p.gcnArchName);
+        std::printf("  device %d: %s, %d WGPs\n", d, p.gcnArchName, p.multiProcessorCount);
         if (!arch_matches_selftest(p.gcnArchName))
             continue;
         if (!inherited.empty()) {

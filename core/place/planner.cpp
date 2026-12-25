@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -837,16 +838,28 @@ int Planner::assign_expert_tiered(Plan* p) {
          * path (D2H, donor first). Funded units demote as a copyless drop; Mover::init allocates
          * pool slots from these same flags, so the two cannot drift. Classic model (off): only
          * the slab is charged, exactly as before. */
-        if (copyless)
-            for (int32_t ui : order) {
+        /* RADIANCE_PARTIAL_COPYLESS (the default) funds from the coldest-ranked resident up, since
+         * those are the ones a swap demotes; 0 funds from the hottest down. With room for all of
+         * them the order does not matter. */
+        p->partial_copyless = false;
+        p->copy_funded = p->copy_unfunded = 0;
+        if (copyless) {
+            const bool coldest_first = place_env("RADIANCE_PARTIAL_COPYLESS", 1) != 0;
+            for (size_t i = 0; i < order.size(); ++i) {
+                const int32_t ui = order[coldest_first ? order.size() - 1 - i : i];
                 MoveUnit& mu = p->units[(size_t)ui];
                 if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
                 if (mu.tier != Tier::VRAM || !mu.movable) continue;
                 if (fall.host_used + mu.slot_bytes <= fall.host_budget) {
                     mu.copy = true;
                     fall.host_used += mu.slot_bytes;
+                    ++p->copy_funded;
+                } else {
+                    ++p->copy_unfunded;
                 }
             }
+            p->partial_copyless = coldest_first && p->copy_unfunded > 0;
+        }
 
         /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
         std::vector<int64_t> resident(p->classes.size(), 0), staged(p->classes.size(), 0),
@@ -917,6 +930,12 @@ int Planner::assign_expert_tiered(Plan* p) {
             return RAD_E_NOMEM;
         }
     }
+    if (in_.config && in_.config->copyless_residents && p->dynamic &&
+        place_env("RADIANCE_PARTIAL_COPYLESS", 1) != 0)
+        RAD_INFO("placement: --copyless-residents: %lld of %lld resident experts have a host copy; "
+                 "%lld demote by a copy to the host pool",
+                 (long long)p->copy_funded, (long long)(p->copy_funded + p->copy_unfunded),
+                 (long long)p->copy_unfunded);
     return rc;
 }
 
@@ -1315,6 +1334,42 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
              "above %.4g); %lld of the hot set had no VRAM slot and stay where the strategy put "
              "them", (double)cfg.expert_pin_top, (long long)pinned, (long long)shares.size(),
              (double)threshold, (long long)left);
+}
+
+/* ------------------------------------------------------------------ environment knobs */
+int64_t place_env(const char* name, int64_t def) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const long long x = std::strtoll(v, &end, 10);
+    return end == v ? def : (int64_t)x;
+}
+
+int64_t stage_ring_override() {
+    const int64_t mib = place_env("RADIANCE_STAGE_RING_MB", 0);
+    return mib > 0 ? std::min<int64_t>(std::max<int64_t>(mib, 128), 768) << 20 : 0;
+}
+
+StageRingSplit stage_ring_split(int64_t want, int64_t stage, int64_t experts, int64_t expert_floor,
+                                int64_t weights_mib, int64_t kv_mib, int64_t kv_one) {
+    constexpr int64_t kMiB = (int64_t)1 << 20;
+    StageRingSplit s{ false, stage, weights_mib, kv_mib };
+    if (want <= 0 || stage <= 0) return s;
+    /* Whole MiB, against the ring: what it takes is rounded up and what it gives back down. */
+    if (want <= stage) {
+        s.weights_mib += (stage - want) / kMiB;
+    } else {
+        const int64_t cut = (want - stage + kMiB - 1) / kMiB;
+        if (experts - cut * kMiB >= std::max<int64_t>(expert_floor, kMiB) && weights_mib > cut)
+            s.weights_mib -= cut;
+        else if ((kv_mib - cut) * kMiB >= std::max<int64_t>(kv_one, kMiB))
+            s.kv_mib -= cut;
+        else
+            return s;
+    }
+    s.stage = want;
+    s.ok = true;
+    return s;
 }
 
 /* ------------------------------------------------------------------ plan */

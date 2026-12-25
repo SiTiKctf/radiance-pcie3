@@ -2166,6 +2166,7 @@ struct LoanRig {
     /* MoverConfig::turnover_adaptive and its floor, for the test of it. */
     bool        adaptive = false;
     int         floor = 0;
+    bool        copyless = false;
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
@@ -2176,6 +2177,7 @@ struct LoanRig {
         mc.turnover_slots = turnover;
         mc.turnover_adaptive = adaptive;
         if (adaptive) mc.turnover_floor = floor;
+        mc.copyless_residents = copyless;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
         RAD_TRY(m.bind_compute_stream(compute, 0));
@@ -2626,6 +2628,349 @@ TEST(a_shrinking_loan_moves_a_donor_out_before_its_slot_is_given_back) {
     int bad = 0;
     CHECK_OK(stamp_units(r, true, &bad));
     CHECK_EQ(bad, 0);
+}
+
+/* ---- RADIANCE_FAST_REFILL, RADIANCE_PARTIAL_COPYLESS, RADIANCE_STAGE_RING_MB ------------------- */
+namespace {
+/* One environment variable for a scope; null unsets it. */
+struct EnvVar {
+    std::string name, was;
+    bool had = false;
+    EnvVar(const char* n, const char* v) : name(n) {
+        if (const char* old = std::getenv(n)) { had = true; was = old; }
+        if (v) setenv(n, v, 1); else unsetenv(n);
+    }
+    ~EnvVar() {
+        if (had) setenv(name.c_str(), was.c_str(), 1); else unsetenv(name.c_str());
+    }
+};
+
+/* 200 small experts with 160 lent slots, `n_hot` of the pooled ones at heat `heat`, and the first
+ * balance() after the loan. */
+struct RefillRig {
+    static constexpr int64_t kEach = 64 * KiB, kStrip = 160 * (kEach + RAD_ALIGN_UNIT);
+    Fixture     f;
+    Plan        plan;
+    HeatEngine  h;
+    Mover       m;
+    void*       mem = nullptr;
+    RadStream   compute = nullptr;
+    int         d = 0;
+
+    int build(int n_hot, int heat) {
+        std::vector<rad_weight> ex;
+        build_moe(f, 200, kEach, &ex);
+        RAD_TRY(run_plan(f.prog, make_config("expert_tiered", 3, 64), &plan));
+        RAD_TRY(h.init(plan, HeatParams{}));
+        MoverConfig mc;
+        mc.turnover_slots = 0;
+        RAD_TRY(m.init(f.prog, plan, mc));
+        RAD_TRY(rad_stream_create(&compute, 0));
+        RAD_TRY(m.bind_compute_stream(compute, 0));
+        mem = rad_dev_alloc(kStrip, RAD_MEM_DEVICE);
+        if (!mem) return RAD_E_NOMEM;
+        LoanStrip st;
+        st.top = (char*)mem + kStrip;
+        st.bytes = kStrip;
+        st.unit_bytes = kStrip;
+        st.unit_tokens = 1;
+        RAD_TRY(m.lend_from(Mover::kLendArena, { st }));
+        std::vector<int32_t> ids, counts;
+        for (const MoveUnit& mu : plan.units)
+            if (mu.expert >= 0 && mu.tier == Tier::HostPinned && (int)ids.size() < n_hot) {
+                ids.push_back(mu.expert);
+                counts.push_back(heat);
+            }
+        if (!ids.empty()) h.observe_ids(0, ids.data(), counts.data(), (int32_t)ids.size());
+        RAD_TRY(m.set_loan(Mover::kLendArena, 1));
+        RAD_TRY(m.begin_dispatch(d++, &h));
+        return m.balance(&h);
+    }
+    int64_t in_flight() const {
+        int64_t n = 0;
+        for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) n += h.busy(u);
+        return n;
+    }
+    ~RefillRig() {
+        (void)m.detach_compute();
+        if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); }
+        if (mem) rad_dev_free(mem, RAD_MEM_DEVICE);
+    }
+};
+}  /* namespace */
+
+/* The stock fill issues every empty lent slot in one step. The fast refill sends the hottest first,
+ * at most its cap a step, reaches the same residency, and never wants for a move record. */
+TEST(a_fast_refill_paces_empty_slots_hottest_first) {
+    int64_t slots = 0;
+    {
+        EnvVar off("RADIANCE_FAST_REFILL", "0");
+        EnvVar cap("RADIANCE_REFILL_MOVES", "64");
+        RefillRig r;
+        REQUIRE_EQ(r.build(40, 2), RAD_OK);
+        slots = r.m.flex_capacity() / RefillRig::kEach;
+        REQUIRE(slots > 128 && slots < 256);
+        CHECK_EQ(r.in_flight(), slots);
+        CHECK_EQ(r.m.stats().refills_paced, (uint64_t)0);
+    }
+    EnvVar on("RADIANCE_FAST_REFILL", nullptr);
+    {
+        EnvVar cap("RADIANCE_REFILL_MOVES", "1");    /* clamped to 64 */
+        RefillRig r;
+        REQUIRE_EQ(r.build(40, 2), RAD_OK);
+        CHECK_EQ(r.in_flight(), (int64_t)64);
+        int hot = 0;
+        for (int32_t u = 0; u < (int32_t)r.plan.units.size(); ++u) hot += r.h.busy(u) && r.h.heat(u) > 1.0f;
+        CHECK_EQ(hot, 40);
+        CHECK_OK(r.m.balance(&r.h));                 /* the next step's 64, then the remainder */
+        CHECK_EQ(r.m.stats().refills_paced, (uint64_t)2);
+        CHECK_OK(r.m.balance(&r.h));
+        for (Deadline dl; r.m.free_move_records() < r.m.move_records() && !dl.passed();) {
+            CHECK_OK(rad_stream_sync(r.compute));
+            CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+        }
+        CHECK_EQ(r.m.stats().promotions, (uint64_t)slots);
+        CHECK_EQ(r.m.stats().no_record, (uint64_t)0);
+        std::string why;
+        CHECK(r.m.slots_consistent(&why));
+    }
+    {
+        EnvVar cap("RADIANCE_REFILL_MOVES", nullptr);
+        RefillRig r;
+        REQUIRE_EQ(r.build(0, 0), RAD_OK);
+        CHECK_EQ(r.in_flight(), slots);              /* under the default cap: all, cold ones too */
+    }
+}
+
+/* A unit routed twice fills an empty slot but evicts nobody: the swap guards are the stock ones. */
+TEST(a_fast_refill_leaves_the_eviction_guards_alone) {
+    const HeatParams hp;
+    CHECK_EQ(hp.hysteresis, 1.50f);
+    CHECK_EQ(hp.min_gain, 2.50f);
+    CHECK_EQ(hp.admit_heat, 8.0f);
+    EnvVar on("RADIANCE_FAST_REFILL", nullptr);
+    EnvVar cap("RADIANCE_REFILL_MOVES", nullptr);
+    RefillRig r;
+    REQUIRE_EQ(r.build(130, 2), RAD_OK);
+    CHECK(r.in_flight() >= 130);
+    HeatEngine h;                                    /* the same heats, nothing in flight */
+    CHECK_OK(h.init(r.plan, hp));
+    int32_t pooled = -1;
+    for (const MoveUnit& mu : r.plan.units)
+        if (mu.expert >= 0 && mu.tier == Tier::HostPinned) { pooled = mu.expert; break; }
+    REQUIRE(pooled >= 0);
+    int32_t n = 2;
+    h.observe_ids(0, &pooled, &n, 1);
+    std::vector<Swap> sw;
+    CHECK_OK(h.step(&sw));
+    CHECK(sw.empty());
+    n = 1;
+    h.observe_ids(0, &pooled, &n, 1);                /* 2.97, past the 2.5 against a cold victim */
+    CHECK_OK(h.step(&sw));
+    CHECK_EQ(sw.size(), (size_t)1);
+}
+
+/* With pool room for some residents' copies the coldest-ranked hold them; 0 keeps the stock order,
+ * and with room for all the two agree. */
+TEST(a_partial_copyless_pool_funds_the_coldest_residents) {
+    HeatFixture hf(24);
+    hf.cfg.copyless_residents = true;
+    std::vector<RadFileProfile> prof(24);
+    for (int e = 0; e < 24; ++e) {
+        prof[(size_t)e].layer = 0;
+        prof[(size_t)e].expert = e;
+        prof[(size_t)e].share = (float)(100 - e);
+    }
+    auto funded = [&](int64_t pool_mib, const char* env, Plan* p) {
+        EnvVar v("RADIANCE_PARTIAL_COPYLESS", env);
+        hf.cfg.host_pool_mib = pool_mib;
+        CHECK_OK(run_plan(hf.f.prog, hf.cfg, p, prof.data(), 24));
+        std::vector<int32_t> out;
+        for (const MoveUnit& mu : p->units) if (mu.copy) out.push_back(mu.expert);
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    Plan p;
+    funded(64, nullptr, &p);
+    int n_res = 0;
+    for (const MoveUnit& mu : p.units) n_res += mu.expert >= 0 && mu.tier == Tier::VRAM;
+    REQUIRE(n_res >= 4);
+    CHECK(!p.partial_copyless);
+    CHECK_EQ(p.copy_funded, (int64_t)n_res);
+    CHECK(funded(64, nullptr, &p) == funded(64, "0", &p));
+
+    const int64_t tight = 24 - n_res + 2;            /* everything off the card, and two copies */
+    CHECK(funded(tight, nullptr, &p) == (std::vector<int32_t>{ n_res - 2, n_res - 1 }));
+    CHECK(p.partial_copyless);
+    CHECK_EQ(p.copy_unfunded, (int64_t)(n_res - 2));
+    CHECK(funded(tight, "0", &p) == (std::vector<int32_t>{ 0, 1 }));
+    CHECK(!p.partial_copyless);
+}
+
+namespace {
+/* A rig whose pool holds every off-card expert and `copies` of the residents' copies, stamped. */
+int partial_rig(LoanRig& r, int copies) {
+    r.copyless = true;
+    r.turnover = 2;
+    r.hf.cfg.copyless_residents = true;
+    int off = 0;
+    for (const MoveUnit& mu : r.hf.plan.units) off += mu.expert >= 0 && mu.tier != Tier::VRAM;
+    r.hf.cfg.host_pool_mib = off + copies;
+    RAD_TRY(run_plan(r.hf.f.prog, r.hf.cfg, &r.hf.plan));
+    RAD_TRY(r.build());
+    RAD_TRY(stamp_units(r, false, nullptr));
+    return r.m.seed_host_copies();
+}
+int quiet(LoanRig& r) {
+    for (Deadline dl; (any_busy(r.h, r.hf.plan) || r.m.free_move_records() < r.m.move_records()) &&
+                      !dl.passed();)
+        RAD_TRY(r.dispatch());
+    return RAD_OK;
+}
+/* Every resident planned without a copy, demoted once each against a promotion, with no loan. */
+int demote_unfunded(LoanRig& r, int* stuck) {
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) {
+        const MoveUnit& mu = r.hf.plan.units[(size_t)u];
+        if (mu.expert < 0 || mu.tier != Tier::VRAM || mu.copy || r.h.tier(u) != Tier::VRAM) continue;
+        Swap s;
+        s.demote = u;
+        for (int32_t v = 0; v < (int32_t)r.hf.plan.units.size() && s.promote < 0; ++v)
+            if (r.hf.plan.units[(size_t)v].movable && r.h.tier(v) == Tier::HostPinned) s.promote = v;
+        r.h.set_busy(s.promote, true);
+        r.h.set_busy(s.demote, true);
+        if (r.m.issue(s, &r.h) < 0) r.h.abandon(s);
+        RAD_TRY(quiet(r));
+        *stuck += r.h.tier(u) == Tier::VRAM;
+    }
+    return RAD_OK;
+}
+}  /* namespace */
+
+/* A resident with no copy crosses the link when it leaves, into a slot a hot resident's spare copy
+ * gave up; one with a copy crosses nothing. Funded without that handover (the plan flag off, as
+ * stock runs), the pool has no slot and the swap's demotion half never goes out. */
+TEST(a_mixed_copyless_pool_demotes_a_resident_with_no_copy) {
+    EnvVar on("RADIANCE_PARTIAL_COPYLESS", nullptr);
+    {
+        LoanRig r(24);
+        REQUIRE_EQ(partial_rig(r, 2), RAD_OK);
+        REQUIRE(r.hf.plan.partial_copyless);
+        std::string why;
+        CHECK(r.m.slots_consistent(&why));
+        int32_t with = -1, without = -1;
+        for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) {
+            const MoveUnit& mu = r.hf.plan.units[(size_t)u];
+            if (mu.expert < 0 || mu.tier != Tier::VRAM) continue;
+            (mu.copy ? with : without) = u;
+        }
+        REQUIRE(with >= 0 && without >= 0);
+        auto demote = [&](int32_t u) {
+            const uint64_t was = r.m.stats().d2h_bytes;
+            Swap s;
+            s.demote = u;
+            r.h.set_busy(u, true);
+            CHECK_OK(r.m.issue(s, &r.h));
+            CHECK_OK(quiet(r));
+            CHECK(r.h.tier(u) == Tier::HostPinned);
+            return r.m.stats().d2h_bytes - was;
+        };
+        CHECK_EQ(demote(with), (uint64_t)0);
+        CHECK_EQ(demote(without), (uint64_t)r.hf.plan.units[(size_t)without].bytes);
+        CHECK_EQ(r.m.stats().copies_ceded, (uint64_t)1);
+        int bad = 0;
+        CHECK_OK(stamp_units(r, true, &bad));
+        CHECK_EQ(bad, 0);
+        CHECK(r.m.slots_consistent(&why));
+    }
+    int stuck = 0;
+    LoanRig a(24);
+    REQUIRE_EQ(partial_rig(a, 2), RAD_OK);
+    CHECK_OK(demote_unfunded(a, &stuck));
+    CHECK_EQ(stuck, 0);
+    CHECK_EQ(a.m.stats().starved_pool, (uint64_t)0);
+
+    LoanRig b(24);
+    REQUIRE_EQ(partial_rig(b, 2), RAD_OK);
+    b.hf.plan.partial_copyless = false;
+    CHECK_OK(demote_unfunded(b, &stuck));
+    CHECK(stuck > 0);
+    CHECK(b.m.stats().starved_pool > 0);
+}
+
+/* Swaps, loans, shrinks and recalls over a mixed pool, 0 to all copies funded: whenever the mover is
+ * idle each slot has one owner, every unit off the card has its copy, and all bytes are right. */
+TEST(a_mixed_copyless_pool_keeps_every_slot_and_byte_through_churn) {
+    EnvVar on("RADIANCE_PARTIAL_COPYLESS", nullptr);
+    for (int copies : { 0, 1, 2, 3, 40 }) {
+        LoanRig r(24);
+        REQUIRE_EQ(partial_rig(r, copies), RAD_OK);
+        CHECK_EQ(r.hf.plan.partial_copyless, copies < 4);
+        const int32_t n = (int32_t)r.hf.plan.units.size();
+        Rnd rnd{ 0x51ED270Bu + (uint32_t)copies };
+        std::string why;
+        for (int round = 0; round < 8; ++round) {
+            CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll * rnd(5) / 4));
+            for (int step = 0; step < 12; ++step) {
+                std::vector<int32_t> ids{ (int32_t)rnd(24), (int32_t)rnd(24) }, cnt{ 6, 3 };
+                r.h.observe_ids(0, ids.data(), cnt.data(), 2);
+                CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+                r.work.run(r.compute);
+                std::vector<Swap> sw;
+                CHECK_OK(r.h.step(&sw));
+                for (const Swap& s : sw)
+                    if (r.m.issue(s, &r.h) < 0) r.h.abandon(s);
+                CHECK_OK(r.m.balance(&r.h));
+            }
+            if (round % 2) CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+            CHECK_OK(quiet(r));
+            const bool ok = r.m.slots_consistent(&why);
+            if (!ok) RAD_ERR("copies %d round %d: %s", copies, round, why.c_str());
+            REQUIRE(ok);
+            int bad = 0;
+            CHECK_OK(stamp_units(r, true, &bad));
+            REQUIRE_EQ(bad, 0);
+        }
+        CHECK_EQ(r.m.stats().stranded, (uint64_t)0);
+        CHECK(r.m.stats().demotions > 0);
+        if (copies == 40) CHECK_EQ(r.m.stats().d2h_bytes, (uint64_t)0);
+        if (copies < 4) CHECK(r.m.stats().d2h_bytes > 0);
+        CHECK(resident_count(r.h, r.hf.plan) > 0 && n > 0);
+    }
+}
+
+/* The ring's override: parsed and clamped, and paid for inside the split it is given. */
+TEST(the_stage_ring_override_keeps_the_cards_total) {
+    {
+        EnvVar v("RADIANCE_STAGE_RING_MB", nullptr);
+        CHECK_EQ(stage_ring_override(), (int64_t)0);
+    }
+    const std::pair<const char*, int64_t> want[] = { { "0", 0 },     { "-5", 0 },   { "x", 0 },
+                                                     { "1", 128 },   { "512", 512 }, { "9999", 768 } };
+    for (const auto& [text, mib] : want) {
+        EnvVar v("RADIANCE_STAGE_RING_MB", text);
+        CHECK_EQ(stage_ring_override(), mib * MiB);
+    }
+    const int64_t stage = 252 * MiB + 400 * KiB;
+    const int64_t total = stage + (9000 + 1000) * MiB;
+    auto sum = [](const StageRingSplit& s) { return s.stage + (s.weights_mib + s.kv_mib) * MiB; };
+    StageRingSplit s = stage_ring_split(512 * MiB, stage, 8000 * MiB, 7000 * MiB, 9000, 1000, 500 * MiB);
+    CHECK(s.ok);                                     /* the experts pay while above their floor */
+    CHECK_EQ(s.weights_mib, (int64_t)(9000 - 260));
+    CHECK_EQ(s.kv_mib, (int64_t)1000);
+    CHECK(sum(s) <= total && sum(s) > total - MiB);
+    s = stage_ring_split(512 * MiB, stage, 8000 * MiB, 7900 * MiB, 9000, 1000, 500 * MiB);
+    CHECK(s.ok);                                     /* then the cache, while it keeps one context */
+    CHECK_EQ(s.weights_mib, (int64_t)9000);
+    CHECK_EQ(s.kv_mib, (int64_t)(1000 - 260));
+    s = stage_ring_split(512 * MiB, stage, 8000 * MiB, 7900 * MiB, 9000, 1000, 900 * MiB);
+    CHECK(!s.ok);
+    CHECK_EQ(s.stage, stage);
+    CHECK_EQ(sum(s), total);
+    s = stage_ring_split(128 * MiB, stage, 8000 * MiB, 7900 * MiB, 9000, 1000, 900 * MiB);
+    CHECK(s.ok);                                     /* a smaller ring gives the experts its room */
+    CHECK_EQ(s.weights_mib, (int64_t)(9000 + 124));
+    CHECK(sum(s) <= total && sum(s) > total - MiB);
+    CHECK(!stage_ring_split(512 * MiB, 0, 8000 * MiB, 0, 9000, 1000, 0).ok);   /* no ring to resize */
 }
 
 /* A unit in a lent slot keeps its host copy, so giving the slot back changes its address without
